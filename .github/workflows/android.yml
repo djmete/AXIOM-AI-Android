@@ -59,11 +59,11 @@ jobs:
           if missing:
               raise SystemExit('::error::Incomplete source archive (expected project root): '+', '.join(missing))
           gradle = (source/'app/build.gradle.kts').read_text(encoding='utf-8')
-          if not re.search(r'\bversionCode\s*=\s*208\b', gradle) or not re.search(r'\bversionName\s*=\s*"20\.8\.0"', gradle):
-              raise SystemExit('::error::Version mismatch. Upload v20.8.0 axiom.zip and android.yml together, then run again.')
+          if not re.search(r'\bversionCode\s*=\s*209\b', gradle) or not re.search(r'\bversionName\s*=\s*"20\.9\.0"', gradle):
+              raise SystemExit('::error::Version mismatch. Upload v20.9.0 axiom.zip and android.yml together, then run again.')
           if not list((source/'tests').glob('test_mobile_*.py')):
               raise SystemExit('::error::Python tests missing from source.')
-          print('AXIOM v20.8.0 source layout verified; test/build paths ready.')
+          print('AXIOM v20.9.0 source layout verified; test/build paths ready.')
           AXIOM_SOURCE_PY
       - uses: actions/setup-java@v5
         with:
@@ -132,11 +132,11 @@ jobs:
           if missing:
               raise SystemExit('::error::Incomplete source archive (expected project root): '+', '.join(missing))
           gradle = (source/'app/build.gradle.kts').read_text(encoding='utf-8')
-          if not re.search(r'\bversionCode\s*=\s*208\b', gradle) or not re.search(r'\bversionName\s*=\s*"20\.8\.0"', gradle):
-              raise SystemExit('::error::Version mismatch. Upload v20.8.0 axiom.zip and android.yml together, then run again.')
+          if not re.search(r'\bversionCode\s*=\s*209\b', gradle) or not re.search(r'\bversionName\s*=\s*"20\.9\.0"', gradle):
+              raise SystemExit('::error::Version mismatch. Upload v20.9.0 axiom.zip and android.yml together, then run again.')
           if not list((source/'tests').glob('test_mobile_*.py')):
               raise SystemExit('::error::Python tests missing from source.')
-          print('AXIOM v20.8.0 source layout verified; test/build paths ready.')
+          print('AXIOM v20.9.0 source layout verified; test/build paths ready.')
           AXIOM_SOURCE_PY
       - uses: actions/setup-java@v5
         with:
@@ -157,16 +157,20 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$AXIOM_DEBUG_KEYSTORE_B64" ]; then
-            mkdir -p "$HOME/.android"
-            printf '%s' "$AXIOM_DEBUG_KEYSTORE_B64" | base64 --decode > "$HOME/.android/debug.keystore"
-            chmod 600 "$HOME/.android/debug.keystore"
-            keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey >/dev/null
+            key_dir="$RUNNER_TEMP/axiom-signing"
+            mkdir -p "$key_dir"
+            chmod 700 "$key_dir"
+            key_path="$key_dir/debug.keystore"
+            printf '%s' "$AXIOM_DEBUG_KEYSTORE_B64" | base64 --decode > "$key_path"
+            chmod 600 "$key_path"
+            keytool -list -keystore "$key_path" -storepass android -alias androiddebugkey >/dev/null
             mkdir -p build
-            keytool -exportcert -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1 > build/expected-cert.txt
+            keytool -exportcert -keystore "$key_path" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1 > build/expected-cert.txt
             if [ -n "$AXIOM_SIGNER_SHA256" ]; then
               expected="$(printf '%s' "$AXIOM_SIGNER_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
               test "$expected" = "$(cat build/expected-cert.txt)" || { echo '::error::Signing certificate differs from repository pin.'; exit 1; }
             fi
+            printf 'AXIOM_DEBUG_KEYSTORE_PATH=%s\n' "$key_path" >> "$GITHUB_ENV"
             echo "kind=configured-key" >> "$GITHUB_OUTPUT"
           else
             if [ -n "$AXIOM_SIGNER_SHA256" ]; then echo '::error::Pinned signer requires the existing keystore secret.'; exit 1; fi
@@ -174,7 +178,12 @@ jobs:
             echo 'kind=disposable-ci-key' >> "$GITHUB_OUTPUT"
           fi
       - name: Build and verify Android
-        run: gradle --no-daemon lintDebug testDebugUnitTest assembleDebug
+        run: |
+          set -euo pipefail
+          if [ '${{ steps.signing-key.outputs.kind }}' = configured-key ]; then
+            test -n "${AXIOM_DEBUG_KEYSTORE_PATH:-}" && test -s "$AXIOM_DEBUG_KEYSTORE_PATH"
+          fi
+          gradle --no-daemon lintDebug testDebugUnitTest assembleDebug
       - name: Verify APK identity and signing continuity
         run: |
           set -euo pipefail
@@ -199,9 +208,10 @@ jobs:
             axiom-source/app/build/apk-badging.txt
             axiom-source/app/build/apk-signing.txt
             axiom-source/app/build/apk-acceptance.json
+            axiom-source/build/expected-cert.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: AXIOM-AI-v20.8.0-${{ steps.signing-key.outputs.kind }}-debug
+          name: AXIOM-AI-v20.9.0-${{ steps.signing-key.outputs.kind }}-debug
           path: axiom-source/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
