@@ -6,20 +6,139 @@ jobs:
   mobile-core-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: axiom-source
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare AXIOM source from archive
+        working-directory: .
+        run: |
+          set -euo pipefail
+          python3 - <<'AXIOM_SOURCE_PY'
+          from pathlib import Path, PurePosixPath
+          import re, shutil, stat, zipfile
+          
+          root = Path.cwd()
+          source = root / 'axiom-source'
+          archive = root / 'axiom.zip'
+          required = ('settings.gradle.kts','build.gradle.kts','gradle.properties','app/build.gradle.kts',
+                      'app/src/main/AndroidManifest.xml','tests/run-host-tests.sh','tests/apk_gate.py',
+                      'tests/run-device-acceptance.sh','tests/device_gate.py','tests/emulator-smoke.sh')
+          if source.exists() or source.is_symlink():
+              raise SystemExit('::error::Reserved axiom-source path already exists. Use axiom.zip or unpacked project root.')
+          source.mkdir()
+          if archive.is_file() and not archive.is_symlink():
+              with zipfile.ZipFile(archive) as z:
+                  entries = z.infolist()
+                  if not entries or len(entries) > 5000 or sum(i.file_size for i in entries) > 128*1024*1024:
+                      raise SystemExit('::error::Invalid axiom.zip size or entry count.')
+                  seen = set()
+                  for i in entries:
+                      name = i.filename.rstrip('/')
+                      parts = name.split('/')
+                      if not name or '\\' in name or any(p in ('', '.', '..') for p in parts) or ':' in parts[0] or PurePosixPath(name).is_absolute() or name in seen or stat.S_ISLNK(i.external_attr >> 16) or i.flag_bits & 1:
+                          raise SystemExit('::error::Unsafe, duplicate or encrypted ZIP entry.')
+                      seen.add(name)
+                  z.extractall(source)  # CRC is verified by ZipFile while reading each entry.
+              print('Prepared source from axiom.zip')
+          elif not archive.exists() and not archive.is_symlink() and all((root/p).is_file() for p in required):
+              # Also support repositories that commit the extracted project, never merge two layouts.
+              for name in ('app','tests','docs','tools','previews','.github'):
+                  p = root/name
+                  if p.is_dir():
+                      shutil.copytree(p, source/name, ignore=shutil.ignore_patterns('build','.gradle','__pycache__','*.pyc','*.keystore','*.jks','local.properties'))
+              for name in ('settings.gradle.kts','build.gradle.kts','gradle.properties','README.md','.gitignore'):
+                  if (root/name).is_file(): shutil.copy2(root/name,source/name)
+              print('Prepared source from extracted repository')
+          else:
+              raise SystemExit('::error::Upload axiom.zip to repository root, beside .github/workflows/android.yml.')
+          missing = [p for p in required if not (source/p).is_file()]
+          if missing:
+              raise SystemExit('::error::Incomplete source archive (expected project root): '+', '.join(missing))
+          gradle = (source/'app/build.gradle.kts').read_text(encoding='utf-8')
+          if not re.search(r'\bversionCode\s*=\s*207\b', gradle) or not re.search(r'\bversionName\s*=\s*"20\.7\.0"', gradle):
+              raise SystemExit('::error::Version mismatch. Upload v20.7.0 axiom.zip and android.yml together, then run again.')
+          if not list((source/'tests').glob('test_mobile_*.py')):
+              raise SystemExit('::error::Python tests missing from source.')
+          print('AXIOM v20.7.0 source layout verified; test/build paths ready.')
+          AXIOM_SOURCE_PY
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+      - name: Kotlin toolchain check
+        run: |
+          java -version
+          command -v kotlinc || { echo "::error::Kotlin compiler is missing from the runner."; exit 1; }
+          kotlinc -version
       - run: bash tests/run-host-tests.sh
       - run: python3 -m unittest discover -s tests -p "test_mobile_*.py"
   build:
     needs: [mobile-core-tests]
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: axiom-source
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare AXIOM source from archive
+        working-directory: .
+        run: |
+          set -euo pipefail
+          python3 - <<'AXIOM_SOURCE_PY'
+          from pathlib import Path, PurePosixPath
+          import re, shutil, stat, zipfile
+          
+          root = Path.cwd()
+          source = root / 'axiom-source'
+          archive = root / 'axiom.zip'
+          required = ('settings.gradle.kts','build.gradle.kts','gradle.properties','app/build.gradle.kts',
+                      'app/src/main/AndroidManifest.xml','tests/run-host-tests.sh','tests/apk_gate.py',
+                      'tests/run-device-acceptance.sh','tests/device_gate.py','tests/emulator-smoke.sh')
+          if source.exists() or source.is_symlink():
+              raise SystemExit('::error::Reserved axiom-source path already exists. Use axiom.zip or unpacked project root.')
+          source.mkdir()
+          if archive.is_file() and not archive.is_symlink():
+              with zipfile.ZipFile(archive) as z:
+                  entries = z.infolist()
+                  if not entries or len(entries) > 5000 or sum(i.file_size for i in entries) > 128*1024*1024:
+                      raise SystemExit('::error::Invalid axiom.zip size or entry count.')
+                  seen = set()
+                  for i in entries:
+                      name = i.filename.rstrip('/')
+                      parts = name.split('/')
+                      if not name or '\\' in name or any(p in ('', '.', '..') for p in parts) or ':' in parts[0] or PurePosixPath(name).is_absolute() or name in seen or stat.S_ISLNK(i.external_attr >> 16) or i.flag_bits & 1:
+                          raise SystemExit('::error::Unsafe, duplicate or encrypted ZIP entry.')
+                      seen.add(name)
+                  z.extractall(source)  # CRC is verified by ZipFile while reading each entry.
+              print('Prepared source from axiom.zip')
+          elif not archive.exists() and not archive.is_symlink() and all((root/p).is_file() for p in required):
+              # Also support repositories that commit the extracted project, never merge two layouts.
+              for name in ('app','tests','docs','tools','previews','.github'):
+                  p = root/name
+                  if p.is_dir():
+                      shutil.copytree(p, source/name, ignore=shutil.ignore_patterns('build','.gradle','__pycache__','*.pyc','*.keystore','*.jks','local.properties'))
+              for name in ('settings.gradle.kts','build.gradle.kts','gradle.properties','README.md','.gitignore'):
+                  if (root/name).is_file(): shutil.copy2(root/name,source/name)
+              print('Prepared source from extracted repository')
+          else:
+              raise SystemExit('::error::Upload axiom.zip to repository root, beside .github/workflows/android.yml.')
+          missing = [p for p in required if not (source/p).is_file()]
+          if missing:
+              raise SystemExit('::error::Incomplete source archive (expected project root): '+', '.join(missing))
+          gradle = (source/'app/build.gradle.kts').read_text(encoding='utf-8')
+          if not re.search(r'\bversionCode\s*=\s*207\b', gradle) or not re.search(r'\bversionName\s*=\s*"20\.7\.0"', gradle):
+              raise SystemExit('::error::Version mismatch. Upload v20.7.0 axiom.zip and android.yml together, then run again.')
+          if not list((source/'tests').glob('test_mobile_*.py')):
+              raise SystemExit('::error::Python tests missing from source.')
+          print('AXIOM v20.7.0 source layout verified; test/build paths ready.')
+          AXIOM_SOURCE_PY
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -73,15 +192,16 @@ jobs:
         with:
           name: AXIOM-validation-reports
           path: |
-            app/build/reports/
-            app/build/test-results/
-            app/build/apk-badging.txt
-            app/build/apk-signing.txt
-            app/build/apk-acceptance.json
+            axiom-source/app/build/reports/
+            axiom-source/app/build/test-results/
+            axiom-source/app/build/apk-badging.txt
+            axiom-source/app/build/apk-signing.txt
+            axiom-source/app/build/apk-acceptance.json
       - uses: actions/upload-artifact@v4
         with:
-          name: AXIOM-AI-v20.6.0-${{ steps.signing-key.outputs.kind }}-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: AXIOM-AI-v20.7.0-${{ steps.signing-key.outputs.kind }}-debug
+          path: axiom-source/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
 
       - name: Enable emulator acceleration
         if: github.event_name == 'workflow_dispatch'
@@ -96,10 +216,10 @@ jobs:
           api-level: 35
           target: google_apis
           arch: x86_64
-          script: bash tests/run-device-acceptance.sh
+          script: cd "$GITHUB_WORKSPACE/axiom-source" && bash tests/run-device-acceptance.sh
       - uses: actions/upload-artifact@v4
         if: always() && github.event_name == 'workflow_dispatch'
         with:
           name: AXIOM-device-smoke
-          path: build/device-smoke/
+          path: axiom-source/build/device-smoke/
           if-no-files-found: warn
