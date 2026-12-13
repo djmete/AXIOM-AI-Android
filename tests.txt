@@ -1,0 +1,142 @@
+AXIOM AI v20.6.0 — Portfolio Intelligence
+Actual validation in local container; no authenticated API call, Android build or physical device test.
+Kotlin host suite: exit 0.
+tests/DirectionalSmoke.kt:23:24: warning: unnecessary non-null assertion (!!) on a non-null receiver of type DirectionalForward.Pending
+    val e=first.pending!!.entryTime;val later=e+12*step
+                       ^
+tests/Smoke.kt:379:40: warning: name shadowed: t
+ val forward54=(0 until 80).map{i->val t=now+i*MarketMath.STEP;Forecast("BTCUSDT",t,t+MarketMath.STEP,100.0,if(i%2==0).9 else .1,if(i%2==0)1 else 0)}
+                                       ^
+tests/Smoke.kt:644:102: warning: name shadowed: t
+ val simulatedReplay=CouncilReplay.evaluate("BTCUSDT",replayData,now,maxChecks=5,evaluateSignal={s,b,t->
+                                                                                                     ^
+tests/Smoke.kt:650:157: warning: name shadowed: t
+ val bothReplay=CouncilReplay.evaluate("BTCUSDT",replayData.take(262).mapIndexed{i,b->if(i==250)b.copy(low=95.0)else b},now,maxChecks=1,evaluateSignal={s,b,t->riskReport64.copy(symbol=s,timestamp=t,candleTime=b.last().time,price=b.last().close)})
+                                                                                                                                                            ^
+tests/Smoke.kt:685:30: warning: unnecessary non-null assertion (!!) on a non-null receiver of type ReplayBenchmark
+ check(actualReplay.benchmark!!.always.size==actualReplay.checked)
+                             ^
+tests/Smoke.kt:687:33: warning: unnecessary non-null assertion (!!) on a non-null receiver of type ReplayBenchmark
+ check(simulatedReplay.benchmark!!.council==simulatedReplay.benchmark!!.always)
+                                ^
+tests/Smoke.kt:687:70: warning: unnecessary non-null assertion (!!) on a non-null receiver of type ReplayBenchmark
+ check(simulatedReplay.benchmark!!.council==simulatedReplay.benchmark!!.always)
+                                                                     ^
+PASS: bounded scanner, RAM-only LRU eviction and disk recovery
+PASS: 8 neural models, deterministic evaluation, invalid data rejection, prefix feature invariance, watchlist bounds, partial scanner failure, cost stress
+PASS: chronological lab, invalid cost rejection; council count, neural score, stale data veto, missing candle rejection, capital plan profit/loss
+PASS: preflight capital threshold, independent veto, pause, stale account/data, non-finite input, open exposure, incomplete account, fresh-only leader summary
+PASS: forward-only closed candle audit, late forecast exclusion, missing target, duplicate exclusion, immutable outcome
+PASS: exact-training checkpoint reuse, changed-training invalidation, corrupted checkpoint recovery, invalid weights rejection, liquidity universe filters, fresh evidence council
+PASS: opt-in background policy, explicit pause, recovery notification gate, stale/future status and bounded retry backoff
+PASS: forward quality drift, distinct outcomes, separate critic prompts, incomplete review, foreground voice session policy
+PASS: exact decimal sizing, explicit spend/SL/TP, fresh quotes, spread and drift, veto/quality, exchange minimum, authorization expiry and re-arm policy
+PASS: buy/sell/fee reconciliation, cash discrepancy, duplicate/missing fills, foreign market/fee rejection, reserve, session cap/expiry/loss stop
+PASS: persistent capital anchor, monotonic reserve and loss limit, external cash discrepancy, deterministic contiguous replay, stop-first ambiguity, costs and stale evidence
+PASS: provider epoch fencing, bounded multi-provider memory serialization/recovery, corruption detection, local recall and per-symbol calibration
+PASS: deterministic candidate ranking, fallback after local rejection, stale evidence, no transport retry, pending credential protection, prepared vs ambiguous dispatch recovery
+PASS: bounded execution pagination, cursor encoding, duplicate/empty-page rejection, same-time fill ordering and read-only exit diagnostics
+PASS: fixed-hypothesis forward strategy comparison, transaction-cost stress, flat market, drawdown and sample bounds
+PASS: exchange error-code and DNS diagnostics without raw secret disclosure
+PASS: open inventory reconstruction, exact base balance, fees, duplicate and foreign fee rejection, missing exit warning, worker heartbeat
+PASS: post-precheck price, spread, exit boundary and freshness revalidation
+PASS: Spot orderbook preflight, FOK depth, crossed/unsorted book, stale snapshot, reserve and cash change
+PASS: chronological continual learning, persisted weights, restart equivalence, no duplicate training, missing gap and corrupted checkpoint rejection
+PASS: prior-only regime labels, missing regime evidence, costs and stress, flat data and invalid cost rejection
+PASS: exit observation separation, exact balance, no dust, no locked coin, minimum amount, FOK bid depth and freshness
+PASS: account duplicate/locked/debt/foreign balance rejection and exchange order/fill value reconciliation
+PASS: prepared exit recovery versus dispatched or legacy ambiguous exit IDs
+PASS: independent HMAC SHA-256 GET/POST fixtures and conservative exchange clock window
+PASS: monotonic worker pulse, delayed and failed cycle distinction
+PASS: missed-candle catch-up with overlapping history, restart equivalence, no duplicate training, mismatch preserves original bytes
+PASS: walk-forward selection, disjoint test folds, prefix invariance, future outcome isolation, positive/flat fixtures and cost stress
+PASS: explicit persistent authorization, beyond old count/time limits, loss and invalid counter stop
+PASS: legacy anchor migration, milestone, bounded transfer amount, immutable ID, two-account reconciliation, duplicate rejection and post-transfer profit
+PASS: leverage exposure stress math (research only; no futures order execution)
+PASS: seven-day history windows, 90-day recovery bound, no gaps, cross-window duplicate and incomplete data rejection
+PASS: timestamped reserve transfer journal, legacy migration and historical query window
+PASS: exchange futures contract constraints, invalid leverage step and bounds; read-only
+PASS: read-only Futures exposure, long/short liquidation distance, unknown values, stress, complete pagination and duplicate rejection
+PASS: zero-fill terminal exit re-observation only, bounded attempts, unknown/filled/collision/mismatch rejection
+PASS: prior-only forecast benchmark, sufficient sample threshold, positive/negative skill and conflicting duplicate rejection
+PASS: position margin aggregation, absent values, duplicate and negative margin rejection (read-only)
+PASS: account heartbeat freshness, future timestamp, missing timestamp and stopped service
+PASS: aggregate forward audit rejects conflicting duplicate and late forecast records
+PASS: independent recovery sell quantity/value reconciliation, duplicate and missing executions
+PASS: execution failure propagation, sanitized diagnostics and read-only history fallback
+PASS: fresh exit signal read-only, stale/duplicate report rejection, veto priority
+PASS: voice cancellation generation, late and duplicate callbacks, resume invalidation, surrogate-safe TTS limits
+PASS: shared forecast eligibility across aggregate, per-symbol and drift audits; conflicts, non-finite price and overflow rejection
+PASS: chronological calibration comparison, minimum samples, no cross-symbol learning, duplicate/order invariance (research only)
+PASS: Futures gross and net price stress, unknown liquidation, duplicate rejection, short base asset symbol compatibility; read-only
+PASS: actual authorized SL/TP scenario, negative and double-cost rejection, malformed/stale evidence, risk-first ranking and duplicate rejection
+PASS: capital-room and user caps, modeled 1% risk, gap stress, rounded reward/risk, decimal precision, exchange minimum fail-closed
+PASS: persistent closed-cycle net, actual USDT fees, zero-fill exclusion, sweep neutrality, duplicate rejection, drawdown and loss cooldown
+PASS: persistent high-water circuit, exact 2/5 percent boundaries, risk taper, FUND neutrality, remaining drawdown headroom and order sizing
+PASS: reconciled profit factor and mean net, zero-fill exclusion, undefined denominator
+PASS: independent per-symbol Futures shocks, same-symbol netting, gross concentration and duplicate rejection
+PASS: Time Machine 10000 paths, chronological holdout isolation, insufficient history and double-cost admission veto
+PASS: Time Machine gap losses, simulated worst-case position cap, missing candle rejection, deterministic reproduction
+PASS: 60-day 17280-candle bounded history, 17 pages, incremental refresh, missing gap and conflict rejection
+PASS: 60-day Time Machine, independent recent-regime veto despite positive overall holdout, invalid recent evidence
+PASS: persistent 60-day history restart, checksum corruption, failed write preservation, 16-symbol cap, path validation
+PASS: 5000+5000 multi-block paths, consistency and weak-block veto
+PASS: read-only Futures risk tiers, nominal and leverage boundaries, duplicate and inconsistent tier rejection
+PASS: chronological holdout segment veto, aggregate consistency, unchanged simulation pool and recent result
+PASS: companion health endpoint TLS-only, no credentials in URL, strict status validation
+PASS: Futures risk tier percentage bounds, monotone margin validation, public tier display
+PASS: historical Council replay actual neural pipeline, no-signal result, prefix-only input, non-overlap, stop-first, cost stress, future-data rejection
+PASS: replay chronology segments, weak-period diagnosis, insufficient signal evidence and worst stressed outcome
+PASS: live-only 20-day contiguous history readiness gate, exact boundary and full history; research remains available
+PASS: live daily-block downside filter, minimum samples, nonfinite rejection and weak lower quartile veto
+PASS: matched opportunity benchmark, cash/no-signal zero, same stressed exits, finite validation
+PASS: weighted neural training, deterministic inner selection, training-only feature envelope, recent held-out skill and conservative veto diagnostics
+PASS: chronological ensemble fit/audit isolation, bounded weights, baseline comparisons, disagreement, insufficient and invalid data veto
+PASS: per-model shrink-only calibration, chronological frozen parameters, Brier/log-loss competition and identity fallback
+PASS: calibration veto on missing, invalid and weak evidence; confidence cannot be amplified or reversed; Council integration
+PASS: three expanding chronological folds, target gap, eight candidates, frozen earlier loss and deterministic robust selection
+PASS: worst-fold penalty, invalid data rejection and Council walk-forward integration
+PASS: Phone PAPER: risk veto, simulated bid/ask fees, persistent state checksum, stale/replay rejection, insufficient depth, take profit, circuit breaker, restart, no repeat candle
+PASS: account fee validation, two-sided fees, conservative depth, stale rejection and stressed net admission
+PASS: multi-asset PAPER, aggregate budget, stale-mark admission veto, independent exit, exact fee/PnL, cooldown, circuit and legacy migration
+PASS 80: easy total capital, reserve, expiry, and truthful no-data office state
+PASS 79: environment pinning, bounded live authorization, Spot protective barriers
+PASS 78: Testnet multi-slot budget, cost, funding, FOK and close sizing
+PASS 81: linear directional replay, stress cost, closed contiguous candles, stale/NaN rejection
+PASS 82: exchange history pagination, repeated cursor and incomplete page budget fail closed
+PASS 83: prospective shadow entry, no synthetic history, stop-first, duplicate and missing-bar handling
+PASS 84: persistent forward observations, restart recovery, corrupt record detection and preservation
+PASS 85: balance-derived capital, downward rounding, fixed authorization and no deposit escalation
+PASS 86: micro capital, fee-adjusted exchange exit floor and exact decimal risk boundaries
+PASS 87: eight local net-target neural challengers, disjoint chronology, stop-first and deterministic audit
+PASS 88: prospective shadow, no same-bar fill, decimal net/fees/slippage, stop-first and missing data
+PASS 90: downward-only risk resizing respects remaining portfolio risk and minimum budget
+PASS 89: durable isolated shadow state, restart and checksum fail-closed
+PASS 91: dynamic catalogue, pagination, delisted/ST/stablecoin and liquidity exclusion, freshness and bounded rotation
+PASS 92: Futures same-direction forward evidence, local eight-model veto, session expiry, risk calculation, independent provider role rotation
+PASS 93: unified category-scoped office feed, no selection, bounded history, stale/stop handling
+PASS 94: exact training-only neural checkpoint reuse, changed input and symbol isolation
+PASS 95: official news publication time, deduplication, source and exact symbol boundaries
+PASS 96: 4 independent horizons, closed bars, gap rejection, Spot/linear direction, stressed cost and shock detection
+PASS 97: independent guardian, loss-only budget, cooldown, unknown/duplicate/future records, no winning offset
+PASS 98: conservative fractional Kelly research, minimum samples, separate category, eleven visible roles
+PASS 99: Gemini text model ranking and bounded fallback
+PASS 100: human caution stress proxy and invalid evidence
+PASS 101: decimal fill proof, duplicate/mismatch/unsupported fee rejection, terminal partial recognition
+PASS 102: aligned returns, positive/negative correlation, stale/gap/constant rejection
+PASS 103: prospective neutral baseline and bounded agent ranking
+
+Python source/fixture suite: exit 0
+...............................................................
+----------------------------------------------------------------------
+Ran 63 tests in 0.018s
+
+OK
+
+Syntax parser:
+Kotlin PSI: 6 files, no syntax errors (not Android typecheck)
+
+Adapter compile: PASS against host stubs; initial attempt failed on cross-module Kotlin smart casts; rerun with Guardian and PortfolioLivePolicy source passed. Not Android compilation.
+
+ZIP CRC: PASS; workflow byte equality: PASS; protected prior source equality: PASS.
+SHA256: 8b0443363d02c3b8b75918c2cc6b98449fde33fecb8e6c0d1e7e09fbfb4961c7
