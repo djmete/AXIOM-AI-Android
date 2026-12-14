@@ -59,11 +59,11 @@ jobs:
           if missing:
               raise SystemExit('::error::Incomplete source archive (expected project root): '+', '.join(missing))
           gradle = (source/'app/build.gradle.kts').read_text(encoding='utf-8')
-          if not re.search(r'\bversionCode\s*=\s*209\b', gradle) or not re.search(r'\bversionName\s*=\s*"20\.9\.0"', gradle):
-              raise SystemExit('::error::Version mismatch. Upload v20.9.0 axiom.zip and android.yml together, then run again.')
+          if not re.search(r'\bversionCode\s*=\s*214\b', gradle) or not re.search(r'\bversionName\s*=\s*"21\.4\.0"', gradle):
+              raise SystemExit('::error::Version mismatch. Upload v21.4.0 axiom.zip and android.yml together, then run again.')
           if not list((source/'tests').glob('test_mobile_*.py')):
               raise SystemExit('::error::Python tests missing from source.')
-          print('AXIOM v20.9.0 source layout verified; test/build paths ready.')
+          print('AXIOM v21.4.0 source layout verified; test/build paths ready.')
           AXIOM_SOURCE_PY
       - uses: actions/setup-java@v5
         with:
@@ -132,11 +132,11 @@ jobs:
           if missing:
               raise SystemExit('::error::Incomplete source archive (expected project root): '+', '.join(missing))
           gradle = (source/'app/build.gradle.kts').read_text(encoding='utf-8')
-          if not re.search(r'\bversionCode\s*=\s*209\b', gradle) or not re.search(r'\bversionName\s*=\s*"20\.9\.0"', gradle):
-              raise SystemExit('::error::Version mismatch. Upload v20.9.0 axiom.zip and android.yml together, then run again.')
+          if not re.search(r'\bversionCode\s*=\s*214\b', gradle) or not re.search(r'\bversionName\s*=\s*"21\.4\.0"', gradle):
+              raise SystemExit('::error::Version mismatch. Upload v21.4.0 axiom.zip and android.yml together, then run again.')
           if not list((source/'tests').glob('test_mobile_*.py')):
               raise SystemExit('::error::Python tests missing from source.')
-          print('AXIOM v20.9.0 source layout verified; test/build paths ready.')
+          print('AXIOM v21.4.0 source layout verified; test/build paths ready.')
           AXIOM_SOURCE_PY
       - uses: actions/setup-java@v5
         with:
@@ -211,7 +211,7 @@ jobs:
             axiom-source/build/expected-cert.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: AXIOM-AI-v20.9.0-${{ steps.signing-key.outputs.kind }}-debug
+          name: AXIOM-AI-v21.4.0-${{ steps.signing-key.outputs.kind }}-debug
           path: axiom-source/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
