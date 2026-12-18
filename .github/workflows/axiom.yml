@@ -1,0 +1,785 @@
+name: AXIOM Android
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      extended_history:
+        description: 'Run every archived synthetic release window (slow)'
+        type: boolean
+        default: false
+      rust_pilot:
+        description: 'Run isolated Rust parity research before Kotlin APK checks'
+        type: boolean
+        default: true
+      require_history:
+        description: "Fail when direct public BTC history replay is unavailable (not a profit gate)"
+        type: boolean
+        default: false
+      history_days:
+        description: "Public closed-candle replay duration (BTC/ETH/SOL)"
+        type: choice
+        options: ['60', '90']
+        default: '60'
+      demo_mode:
+        description: 'Optional isolated Bybit Demo API check; never real funds'
+        type: choice
+        options: ['off', 'preflight', 'roundtrip']
+        default: 'off'
+permissions:
+  contents: read
+jobs:
+  mobile-core-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: axiom-source
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare AXIOM source from archive
+        working-directory: .
+        run: |
+          set -euo pipefail
+          python3 - <<'AXIOM_SOURCE_PY'
+          from pathlib import Path, PurePosixPath
+          import re, shutil, stat, zipfile
+          
+          root = Path.cwd()
+          source = root / 'axiom-source'
+          archive = root / 'axiom.zip'
+          required = ('settings.gradle.kts','build.gradle.kts','gradle.properties','app/build.gradle.kts',
+                      'app/src/main/AndroidManifest.xml','tests/run-host-tests.sh','tests/apk_gate.py',
+                      'tests/run-device-acceptance.sh','tests/device_gate.py','tests/emulator-smoke.sh','tests/production_evidence.py')
+          if source.exists() or source.is_symlink():
+              raise SystemExit('::error::Reserved axiom-source path already exists. Use axiom.zip or unpacked project root.')
+          source.mkdir()
+          if archive.is_file() and not archive.is_symlink():
+              with zipfile.ZipFile(archive) as z:
+                  entries = z.infolist()
+                  if not entries or len(entries) > 5000 or sum(i.file_size for i in entries) > 128*1024*1024:
+                      raise SystemExit('::error::Invalid axiom.zip size or entry count.')
+                  seen = set()
+                  directory_entries = set()
+                  for i in entries:
+                      name = i.filename.rstrip('/')
+                      parts = name.split('/')
+                      if not name or '\\' in name or any(p in ('', '.', '..') for p in parts) or ':' in parts[0] or PurePosixPath(name).is_absolute() or name in seen or stat.S_ISLNK(i.external_attr >> 16) or i.flag_bits & 1:
+                          raise SystemExit('::error::Unsafe, duplicate or encrypted ZIP entry.')
+                      seen.add(name)
+                      if i.is_dir(): directory_entries.add(name)
+                  for name in seen:
+                      parts = name.split('/')
+                      for j in range(1,len(parts)):
+                          parent = '/'.join(parts[:j])
+                          if parent in seen and parent not in directory_entries:
+                              raise SystemExit('::error::ZIP file blocks a directory path.')
+                  z.extractall(source)  # CRC is verified by ZipFile while reading each entry.
+              print('Prepared source from axiom.zip')
+          elif not archive.exists() and not archive.is_symlink() and all((root/p).is_file() for p in required):
+              # Also support repositories that commit the extracted project, never merge two layouts.
+              for name in ('app','tests','docs','tools','previews','.github'):
+                  p = root/name
+                  if p.is_dir():
+                      shutil.copytree(p, source/name, ignore=shutil.ignore_patterns('build','.gradle','__pycache__','*.pyc','*.keystore','*.jks','local.properties'))
+              for name in ('settings.gradle.kts','build.gradle.kts','gradle.properties','README.md','.gitignore'):
+                  if (root/name).is_file(): shutil.copy2(root/name,source/name)
+              print('Prepared source from extracted repository')
+          else:
+              raise SystemExit('::error::Upload axiom.zip to repository root, beside .github/workflows/android.yml.')
+          missing = [p for p in required if not (source/p).is_file()]
+          if missing:
+              raise SystemExit('::error::Incomplete source archive (expected project root): '+', '.join(missing))
+          gradle = (source/'app/build.gradle.kts').read_text(encoding='utf-8')
+          if not re.search(r'\bversionCode\s*=\s*501\b', gradle) or not re.search(r'\bversionName\s*=\s*"32\.1\.0"', gradle):
+              raise SystemExit('::error::Version mismatch. Upload v32.1.0 axiom.zip and android.yml together, then run again.')
+          if not list((source/'tests').glob('test_mobile_*.py')):
+              raise SystemExit('::error::Python tests missing from source.')
+          print('AXIOM v32.1.0 source layout verified; test/build paths ready.')
+          AXIOM_SOURCE_PY
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Enable job-local host compilation reuse
+        run: echo "AXIOM_HOST_CACHE=$RUNNER_TEMP/axiom-host-job" >> "$GITHUB_ENV"
+      - name: Kotlin toolchain check
+        run: |
+          java -version
+          command -v kotlinc || { echo "::error::Kotlin compiler is missing from the runner."; exit 1; }
+          kotlinc -version
+      - name: Rust research parity (not an APK dependency)
+        if: github.event_name == 'push' || inputs.rust_pilot == true
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --locked --offline --release --manifest-path tools/rust-core/Cargo.toml
+      - name: Core and 60-day offline resilience tests
+        env:
+          AXIOM_EXTENDED_HISTORY: ${{ inputs.extended_history || false }}
+        run: |
+          python3 tools/generate_soak_history_v294.py "$RUNNER_TEMP/axiom-soak.tsv"
+          python3 tools/generate_stress_history_v292.py "$RUNNER_TEMP/axiom-stress.tsv"
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-holdout.tsv"
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh309.tsv" --seed 309060
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh312.tsv" --seed 312060
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh315.tsv" --seed 315060
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh316.tsv" --seed 316060
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh317.tsv" --seed 317060
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh318.tsv" --seed 318060
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh319.tsv" --seed 319060
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh320.tsv" --seed 320090 --days 90
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh321.tsv" --seed 321090 --days 90
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh322.tsv" --seed 322090 --days 90
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh327.tsv" --seed 327060 --days 60
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh329.tsv" --seed 329060 --days 60
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh339.tsv" --seed 339060 --days 60
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh341.tsv" --seed 341060 --days 60
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh342.tsv" --seed 342060 --days 60
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh343.tsv" --seed 343060 --days 60
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh344.tsv" --seed 344060 --days 60
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh345.tsv" --seed 345060 --days 60
+          python3 tools/generate_holdout_history_v304.py "$RUNNER_TEMP/axiom-fresh346.tsv" --seed 346060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh347.tsv" --seed 347060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh348.tsv" --seed 348060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh349.tsv" --seed 349060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh350.tsv" --seed 350060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh351.tsv" --seed 351060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh352.tsv" --seed 352060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh353.tsv" --seed 353060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh354.tsv" --seed 354060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh355.tsv" --seed 355060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh356.tsv" --seed 356060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh357.tsv" --seed 357060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh358.tsv" --seed 358060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh359.tsv" --seed 359060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh360.tsv" --seed 360060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh361.tsv" --seed 361060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh362.tsv" --seed 362060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh363.tsv" --seed 363060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh364.tsv" --seed 364060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh365.tsv" --seed 365060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh366.tsv" --seed 366060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh367.tsv" --seed 367060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh368.tsv" --seed 368060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh369.tsv" --seed 369060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh370.tsv" --seed 370060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh376-60.tsv" --seed 376060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh376-90.tsv" --seed 376090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh377-60.tsv" --seed 377060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh377-90.tsv" --seed 377090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh378-60.tsv" --seed 378060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh378-90.tsv" --seed 378090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh379-60.tsv" --seed 379060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh379-90.tsv" --seed 379090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh380-60.tsv" --seed 380060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh380-90.tsv" --seed 380090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh381-60.tsv" --seed 381060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh381-90.tsv" --seed 381090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh382-60.tsv" --seed 382060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh382-90.tsv" --seed 382090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh383-60.tsv" --seed 383060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh383-90.tsv" --seed 383090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh384-60.tsv" --seed 384060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh384-90.tsv" --seed 384090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh385-60.tsv" --seed 385060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh385-90.tsv" --seed 385090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh386-60.tsv" --seed 386060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh386-90.tsv" --seed 386090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh387-60.tsv" --seed 387060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh387-90.tsv" --seed 387090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh388-60.tsv" --seed 388060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh388-90.tsv" --seed 388090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh389-60.tsv" --seed 389060 --days 60
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh389-90.tsv" --seed 389090 --days 90
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh390-60.tsv" --seed 390060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh390-90.tsv" --seed 390090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh391-60.tsv" --seed 391060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh391-90.tsv" --seed 391090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh406-60.tsv" --seed 406060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh406-90.tsv" --seed 406090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh407-60.tsv" --seed 407060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh407-90.tsv" --seed 407090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh408-60.tsv" --seed 408060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh408-90.tsv" --seed 408090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh409-60.tsv" --seed 409060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh409-90.tsv" --seed 409090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh410-60.tsv" --seed 410060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh410-90.tsv" --seed 410090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh411-60.tsv" --seed 411060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh411-90.tsv" --seed 411090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh412-60.tsv" --seed 412060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh412-90.tsv" --seed 412090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh413-60.tsv" --seed 413060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh413-90.tsv" --seed 413090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh414-60.tsv" --seed 414060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh414-90.tsv" --seed 414090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh415-60.tsv" --seed 415060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh415-90.tsv" --seed 415090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh416-60.tsv" --seed 416060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh416-90.tsv" --seed 416090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh417-60.tsv" --seed 417060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh417-90.tsv" --seed 417090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh418-60.tsv" --seed 418060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh418-90.tsv" --seed 418090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh419-90.tsv" --seed 419090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh419-60.tsv" --seed 419060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh420-60.tsv" --seed 420060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh420-90.tsv" --seed 420090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh421-60.tsv" --seed 421060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh421-90.tsv" --seed 421090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh422-60.tsv" --seed 422060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh422-90.tsv" --seed 422090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh423-60.tsv" --seed 423060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh423-90.tsv" --seed 423090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh424-60.tsv" --seed 424060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh424-90.tsv" --seed 424090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh425-60.tsv" --seed 425060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh425-90.tsv" --seed 425090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh426-60.tsv" --seed 426060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh426-90.tsv" --seed 426090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh429-60.tsv" --seed 429060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh429-90.tsv" --seed 429090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh431-90.tsv" --seed 431090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh430-90.tsv" --seed 430090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh431-60.tsv" --seed 431060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh430-60.tsv" --seed 430060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh428-60.tsv" --seed 428060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh427-60.tsv" --seed 427060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh428-90.tsv" --seed 428090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh427-90.tsv" --seed 427090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh432-60.tsv" --seed 432060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh432-90.tsv" --seed 432090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh434-60.tsv" --seed 434060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh433-60.tsv" --seed 433060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh434-90.tsv" --seed 434090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh433-90.tsv" --seed 433090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh439-60.tsv" --seed 439060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh442-60.tsv" --seed 442060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh443-60.tsv" --seed 443060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh453-60.tsv" --seed 453060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh454-60.tsv" --seed 454060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh455-60.tsv" --seed 455060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh457-60.tsv" --seed 457060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh459-60.tsv" --seed 459060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh462-60.tsv" --seed 462060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh463-60.tsv" --seed 463060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh464-60.tsv" --seed 464060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh465-60.tsv" --seed 465060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh466-60.tsv" --seed 466060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh467-60.tsv" --seed 467060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh468-60.tsv" --seed 468060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh469-60.tsv" --seed 469060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh470-60.tsv" --seed 470060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh471-60.tsv" --seed 471060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh472-60.tsv" --seed 472060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh473-60.tsv" --seed 473060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh474-60.tsv" --seed 474060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh475-60.tsv" --seed 475060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh476-60.tsv" --seed 476060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh477-60.tsv" --seed 477060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh461-60.tsv" --seed 461060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh460-60.tsv" --seed 460060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh458-60.tsv" --seed 458060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh456-60.tsv" --seed 456060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh452-60.tsv" --seed 452060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh451-60.tsv" --seed 451060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh450-60.tsv" --seed 450060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh449-60.tsv" --seed 449060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh448-60.tsv" --seed 448060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh447-60.tsv" --seed 447060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh446-60.tsv" --seed 446060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh445-60.tsv" --seed 445060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh444-60.tsv" --seed 444060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh441-60.tsv" --seed 441060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh440-60.tsv" --seed 440060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh438-60.tsv" --seed 438060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh437-60.tsv" --seed 437060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh436-60.tsv" --seed 436060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh435-60.tsv" --seed 435060 --days 60 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh439-90.tsv" --seed 439090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh442-90.tsv" --seed 442090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh443-90.tsv" --seed 443090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh453-90.tsv" --seed 453090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh454-90.tsv" --seed 454090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh455-90.tsv" --seed 455090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh457-90.tsv" --seed 457090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh459-90.tsv" --seed 459090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh462-90.tsv" --seed 462090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh463-90.tsv" --seed 463090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh464-90.tsv" --seed 464090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh465-90.tsv" --seed 465090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh466-90.tsv" --seed 466090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh467-90.tsv" --seed 467090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh468-90.tsv" --seed 468090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh469-90.tsv" --seed 469090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh470-90.tsv" --seed 470090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh471-90.tsv" --seed 471090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh472-90.tsv" --seed 472090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh473-90.tsv" --seed 473090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh474-90.tsv" --seed 474090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh475-90.tsv" --seed 475090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh476-90.tsv" --seed 476090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh477-90.tsv" --seed 477090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh461-90.tsv" --seed 461090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh460-90.tsv" --seed 460090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh458-90.tsv" --seed 458090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh456-90.tsv" --seed 456090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh452-90.tsv" --seed 452090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh451-90.tsv" --seed 451090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh450-90.tsv" --seed 450090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh449-90.tsv" --seed 449090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh448-90.tsv" --seed 448090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh447-90.tsv" --seed 447090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh446-90.tsv" --seed 446090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh445-90.tsv" --seed 445090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh444-90.tsv" --seed 444090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh441-90.tsv" --seed 441090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh440-90.tsv" --seed 440090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh438-90.tsv" --seed 438090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh437-90.tsv" --seed 437090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh436-90.tsv" --seed 436090 --days 90 --gap-stress
+          python3 tools/generate_regime_history_v347.py "$RUNNER_TEMP/axiom-fresh435-90.tsv" --seed 435090 --days 90 --gap-stress
+          # Mandatory full host suite + current/previous release windows + soak/stress.
+          # Archived windows remain available via the manual extended-history input.
+          if [[ "$AXIOM_EXTENDED_HISTORY" == true ]]; then
+            AXIOM_477_60_FILE="$RUNNER_TEMP/axiom-fresh477-60.tsv" AXIOM_477_90_FILE="$RUNNER_TEMP/axiom-fresh477-90.tsv" AXIOM_476_60_FILE="$RUNNER_TEMP/axiom-fresh476-60.tsv" AXIOM_476_90_FILE="$RUNNER_TEMP/axiom-fresh476-90.tsv" AXIOM_475_60_FILE="$RUNNER_TEMP/axiom-fresh475-60.tsv" AXIOM_475_90_FILE="$RUNNER_TEMP/axiom-fresh475-90.tsv" AXIOM_474_60_FILE="$RUNNER_TEMP/axiom-fresh474-60.tsv" AXIOM_474_90_FILE="$RUNNER_TEMP/axiom-fresh474-90.tsv" AXIOM_473_60_FILE="$RUNNER_TEMP/axiom-fresh473-60.tsv" AXIOM_473_90_FILE="$RUNNER_TEMP/axiom-fresh473-90.tsv" AXIOM_472_60_FILE="$RUNNER_TEMP/axiom-fresh472-60.tsv" AXIOM_472_90_FILE="$RUNNER_TEMP/axiom-fresh472-90.tsv" AXIOM_471_60_FILE="$RUNNER_TEMP/axiom-fresh471-60.tsv" AXIOM_471_90_FILE="$RUNNER_TEMP/axiom-fresh471-90.tsv" AXIOM_470_60_FILE="$RUNNER_TEMP/axiom-fresh470-60.tsv" AXIOM_470_90_FILE="$RUNNER_TEMP/axiom-fresh470-90.tsv" AXIOM_469_60_FILE="$RUNNER_TEMP/axiom-fresh469-60.tsv" AXIOM_469_90_FILE="$RUNNER_TEMP/axiom-fresh469-90.tsv" AXIOM_468_60_FILE="$RUNNER_TEMP/axiom-fresh468-60.tsv" AXIOM_468_90_FILE="$RUNNER_TEMP/axiom-fresh468-90.tsv" AXIOM_467_60_FILE="$RUNNER_TEMP/axiom-fresh467-60.tsv" AXIOM_467_90_FILE="$RUNNER_TEMP/axiom-fresh467-90.tsv" AXIOM_466_60_FILE="$RUNNER_TEMP/axiom-fresh466-60.tsv" AXIOM_466_90_FILE="$RUNNER_TEMP/axiom-fresh466-90.tsv" AXIOM_465_60_FILE="$RUNNER_TEMP/axiom-fresh465-60.tsv" AXIOM_465_90_FILE="$RUNNER_TEMP/axiom-fresh465-90.tsv" AXIOM_464_60_FILE="$RUNNER_TEMP/axiom-fresh464-60.tsv" AXIOM_464_90_FILE="$RUNNER_TEMP/axiom-fresh464-90.tsv" AXIOM_463_60_FILE="$RUNNER_TEMP/axiom-fresh463-60.tsv" AXIOM_463_90_FILE="$RUNNER_TEMP/axiom-fresh463-90.tsv" AXIOM_462_60_FILE="$RUNNER_TEMP/axiom-fresh462-60.tsv" AXIOM_462_90_FILE="$RUNNER_TEMP/axiom-fresh462-90.tsv" AXIOM_461_60_FILE="$RUNNER_TEMP/axiom-fresh461-60.tsv" AXIOM_461_90_FILE="$RUNNER_TEMP/axiom-fresh461-90.tsv" AXIOM_460_60_FILE="$RUNNER_TEMP/axiom-fresh460-60.tsv" AXIOM_460_90_FILE="$RUNNER_TEMP/axiom-fresh460-90.tsv" AXIOM_459_60_FILE="$RUNNER_TEMP/axiom-fresh459-60.tsv" AXIOM_459_90_FILE="$RUNNER_TEMP/axiom-fresh459-90.tsv" AXIOM_458_60_FILE="$RUNNER_TEMP/axiom-fresh458-60.tsv" AXIOM_458_90_FILE="$RUNNER_TEMP/axiom-fresh458-90.tsv" AXIOM_457_60_FILE="$RUNNER_TEMP/axiom-fresh457-60.tsv" AXIOM_457_90_FILE="$RUNNER_TEMP/axiom-fresh457-90.tsv" AXIOM_456_60_FILE="$RUNNER_TEMP/axiom-fresh456-60.tsv" AXIOM_456_90_FILE="$RUNNER_TEMP/axiom-fresh456-90.tsv" AXIOM_455_60_FILE="$RUNNER_TEMP/axiom-fresh455-60.tsv" AXIOM_455_90_FILE="$RUNNER_TEMP/axiom-fresh455-90.tsv" AXIOM_454_60_FILE="$RUNNER_TEMP/axiom-fresh454-60.tsv" AXIOM_454_90_FILE="$RUNNER_TEMP/axiom-fresh454-90.tsv" AXIOM_453_60_FILE="$RUNNER_TEMP/axiom-fresh453-60.tsv" AXIOM_453_90_FILE="$RUNNER_TEMP/axiom-fresh453-90.tsv" AXIOM_452_60_FILE="$RUNNER_TEMP/axiom-fresh452-60.tsv" AXIOM_452_90_FILE="$RUNNER_TEMP/axiom-fresh452-90.tsv" AXIOM_451_60_FILE="$RUNNER_TEMP/axiom-fresh451-60.tsv" AXIOM_451_90_FILE="$RUNNER_TEMP/axiom-fresh451-90.tsv" AXIOM_450_60_FILE="$RUNNER_TEMP/axiom-fresh450-60.tsv" AXIOM_450_90_FILE="$RUNNER_TEMP/axiom-fresh450-90.tsv" AXIOM_449_60_FILE="$RUNNER_TEMP/axiom-fresh449-60.tsv" AXIOM_449_90_FILE="$RUNNER_TEMP/axiom-fresh449-90.tsv" AXIOM_448_60_FILE="$RUNNER_TEMP/axiom-fresh448-60.tsv" AXIOM_448_90_FILE="$RUNNER_TEMP/axiom-fresh448-90.tsv" AXIOM_447_60_FILE="$RUNNER_TEMP/axiom-fresh447-60.tsv" AXIOM_447_90_FILE="$RUNNER_TEMP/axiom-fresh447-90.tsv" AXIOM_446_60_FILE="$RUNNER_TEMP/axiom-fresh446-60.tsv" AXIOM_446_90_FILE="$RUNNER_TEMP/axiom-fresh446-90.tsv" AXIOM_445_60_FILE="$RUNNER_TEMP/axiom-fresh445-60.tsv" AXIOM_445_90_FILE="$RUNNER_TEMP/axiom-fresh445-90.tsv" AXIOM_444_60_FILE="$RUNNER_TEMP/axiom-fresh444-60.tsv" AXIOM_444_90_FILE="$RUNNER_TEMP/axiom-fresh444-90.tsv" AXIOM_443_60_FILE="$RUNNER_TEMP/axiom-fresh443-60.tsv" AXIOM_443_90_FILE="$RUNNER_TEMP/axiom-fresh443-90.tsv" AXIOM_442_60_FILE="$RUNNER_TEMP/axiom-fresh442-60.tsv" AXIOM_442_90_FILE="$RUNNER_TEMP/axiom-fresh442-90.tsv" AXIOM_441_60_FILE="$RUNNER_TEMP/axiom-fresh441-60.tsv" AXIOM_441_90_FILE="$RUNNER_TEMP/axiom-fresh441-90.tsv" AXIOM_440_60_FILE="$RUNNER_TEMP/axiom-fresh440-60.tsv" AXIOM_440_90_FILE="$RUNNER_TEMP/axiom-fresh440-90.tsv" AXIOM_439_60_FILE="$RUNNER_TEMP/axiom-fresh439-60.tsv" AXIOM_439_90_FILE="$RUNNER_TEMP/axiom-fresh439-90.tsv" AXIOM_438_60_FILE="$RUNNER_TEMP/axiom-fresh438-60.tsv" AXIOM_438_90_FILE="$RUNNER_TEMP/axiom-fresh438-90.tsv" AXIOM_437_60_FILE="$RUNNER_TEMP/axiom-fresh437-60.tsv" AXIOM_437_90_FILE="$RUNNER_TEMP/axiom-fresh437-90.tsv" AXIOM_436_60_FILE="$RUNNER_TEMP/axiom-fresh436-60.tsv" AXIOM_436_90_FILE="$RUNNER_TEMP/axiom-fresh436-90.tsv" AXIOM_435_60_FILE="$RUNNER_TEMP/axiom-fresh435-60.tsv" AXIOM_435_90_FILE="$RUNNER_TEMP/axiom-fresh435-90.tsv" AXIOM_434_60_FILE="$RUNNER_TEMP/axiom-fresh434-60.tsv" AXIOM_434_90_FILE="$RUNNER_TEMP/axiom-fresh434-90.tsv" AXIOM_433_60_FILE="$RUNNER_TEMP/axiom-fresh433-60.tsv" AXIOM_433_90_FILE="$RUNNER_TEMP/axiom-fresh433-90.tsv" AXIOM_432_60_FILE="$RUNNER_TEMP/axiom-fresh432-60.tsv" AXIOM_432_90_FILE="$RUNNER_TEMP/axiom-fresh432-90.tsv" AXIOM_431_60_FILE="$RUNNER_TEMP/axiom-fresh431-60.tsv" AXIOM_431_90_FILE="$RUNNER_TEMP/axiom-fresh431-90.tsv" AXIOM_430_60_FILE="$RUNNER_TEMP/axiom-fresh430-60.tsv" AXIOM_430_90_FILE="$RUNNER_TEMP/axiom-fresh430-90.tsv" AXIOM_429_60_FILE="$RUNNER_TEMP/axiom-fresh429-60.tsv" AXIOM_429_90_FILE="$RUNNER_TEMP/axiom-fresh429-90.tsv" AXIOM_428_60_FILE="$RUNNER_TEMP/axiom-fresh428-60.tsv" AXIOM_428_90_FILE="$RUNNER_TEMP/axiom-fresh428-90.tsv" AXIOM_427_60_FILE="$RUNNER_TEMP/axiom-fresh427-60.tsv" AXIOM_427_90_FILE="$RUNNER_TEMP/axiom-fresh427-90.tsv" AXIOM_426_60_FILE="$RUNNER_TEMP/axiom-fresh426-60.tsv" AXIOM_426_90_FILE="$RUNNER_TEMP/axiom-fresh426-90.tsv" AXIOM_425_60_FILE="$RUNNER_TEMP/axiom-fresh425-60.tsv" AXIOM_425_90_FILE="$RUNNER_TEMP/axiom-fresh425-90.tsv" AXIOM_424_60_FILE="$RUNNER_TEMP/axiom-fresh424-60.tsv" AXIOM_424_90_FILE="$RUNNER_TEMP/axiom-fresh424-90.tsv" AXIOM_423_60_FILE="$RUNNER_TEMP/axiom-fresh423-60.tsv" AXIOM_423_90_FILE="$RUNNER_TEMP/axiom-fresh423-90.tsv" AXIOM_422_60_FILE="$RUNNER_TEMP/axiom-fresh422-60.tsv" AXIOM_422_90_FILE="$RUNNER_TEMP/axiom-fresh422-90.tsv" AXIOM_421_60_FILE="$RUNNER_TEMP/axiom-fresh421-60.tsv" AXIOM_421_90_FILE="$RUNNER_TEMP/axiom-fresh421-90.tsv" AXIOM_420_60_FILE="$RUNNER_TEMP/axiom-fresh420-60.tsv" AXIOM_420_90_FILE="$RUNNER_TEMP/axiom-fresh420-90.tsv" AXIOM_419_60_FILE="$RUNNER_TEMP/axiom-fresh419-60.tsv" AXIOM_419_90_FILE="$RUNNER_TEMP/axiom-fresh419-90.tsv" AXIOM_418_60_FILE="$RUNNER_TEMP/axiom-fresh418-60.tsv" AXIOM_418_90_FILE="$RUNNER_TEMP/axiom-fresh418-90.tsv" AXIOM_417_60_FILE="$RUNNER_TEMP/axiom-fresh417-60.tsv" AXIOM_417_90_FILE="$RUNNER_TEMP/axiom-fresh417-90.tsv" AXIOM_416_60_FILE="$RUNNER_TEMP/axiom-fresh416-60.tsv" AXIOM_416_90_FILE="$RUNNER_TEMP/axiom-fresh416-90.tsv" AXIOM_415_60_FILE="$RUNNER_TEMP/axiom-fresh415-60.tsv" AXIOM_415_90_FILE="$RUNNER_TEMP/axiom-fresh415-90.tsv" AXIOM_414_60_FILE="$RUNNER_TEMP/axiom-fresh414-60.tsv" AXIOM_414_90_FILE="$RUNNER_TEMP/axiom-fresh414-90.tsv" AXIOM_413_60_FILE="$RUNNER_TEMP/axiom-fresh413-60.tsv" AXIOM_413_90_FILE="$RUNNER_TEMP/axiom-fresh413-90.tsv" AXIOM_412_60_FILE="$RUNNER_TEMP/axiom-fresh412-60.tsv" AXIOM_412_90_FILE="$RUNNER_TEMP/axiom-fresh412-90.tsv" AXIOM_411_60_FILE="$RUNNER_TEMP/axiom-fresh411-60.tsv" AXIOM_411_90_FILE="$RUNNER_TEMP/axiom-fresh411-90.tsv" AXIOM_410_60_FILE="$RUNNER_TEMP/axiom-fresh410-60.tsv" AXIOM_410_90_FILE="$RUNNER_TEMP/axiom-fresh410-90.tsv" AXIOM_409_60_FILE="$RUNNER_TEMP/axiom-fresh409-60.tsv" AXIOM_409_90_FILE="$RUNNER_TEMP/axiom-fresh409-90.tsv" AXIOM_408_60_FILE="$RUNNER_TEMP/axiom-fresh408-60.tsv" AXIOM_408_90_FILE="$RUNNER_TEMP/axiom-fresh408-90.tsv" AXIOM_407_60_FILE="$RUNNER_TEMP/axiom-fresh407-60.tsv" AXIOM_407_90_FILE="$RUNNER_TEMP/axiom-fresh407-90.tsv" AXIOM_406_60_FILE="$RUNNER_TEMP/axiom-fresh406-60.tsv" AXIOM_406_90_FILE="$RUNNER_TEMP/axiom-fresh406-90.tsv" AXIOM_MULTI_MARKET=1 AXIOM_391_60_FILE="$RUNNER_TEMP/axiom-fresh391-60.tsv" AXIOM_391_90_FILE="$RUNNER_TEMP/axiom-fresh391-90.tsv" AXIOM_390_60_FILE="$RUNNER_TEMP/axiom-fresh390-60.tsv" AXIOM_390_90_FILE="$RUNNER_TEMP/axiom-fresh390-90.tsv" AXIOM_389_60_FILE="$RUNNER_TEMP/axiom-fresh389-60.tsv" AXIOM_389_90_FILE="$RUNNER_TEMP/axiom-fresh389-90.tsv" AXIOM_388_60_FILE="$RUNNER_TEMP/axiom-fresh388-60.tsv" AXIOM_388_90_FILE="$RUNNER_TEMP/axiom-fresh388-90.tsv" AXIOM_387_60_FILE="$RUNNER_TEMP/axiom-fresh387-60.tsv" AXIOM_387_90_FILE="$RUNNER_TEMP/axiom-fresh387-90.tsv" AXIOM_386_60_FILE="$RUNNER_TEMP/axiom-fresh386-60.tsv" AXIOM_386_90_FILE="$RUNNER_TEMP/axiom-fresh386-90.tsv" AXIOM_385_60_FILE="$RUNNER_TEMP/axiom-fresh385-60.tsv" AXIOM_385_90_FILE="$RUNNER_TEMP/axiom-fresh385-90.tsv" AXIOM_384_60_FILE="$RUNNER_TEMP/axiom-fresh384-60.tsv" AXIOM_384_90_FILE="$RUNNER_TEMP/axiom-fresh384-90.tsv" AXIOM_383_60_FILE="$RUNNER_TEMP/axiom-fresh383-60.tsv" AXIOM_383_90_FILE="$RUNNER_TEMP/axiom-fresh383-90.tsv" AXIOM_382_60_FILE="$RUNNER_TEMP/axiom-fresh382-60.tsv" AXIOM_382_90_FILE="$RUNNER_TEMP/axiom-fresh382-90.tsv" AXIOM_381_60_FILE="$RUNNER_TEMP/axiom-fresh381-60.tsv" AXIOM_381_90_FILE="$RUNNER_TEMP/axiom-fresh381-90.tsv" AXIOM_380_60_FILE="$RUNNER_TEMP/axiom-fresh380-60.tsv" AXIOM_380_90_FILE="$RUNNER_TEMP/axiom-fresh380-90.tsv" AXIOM_379_60_FILE="$RUNNER_TEMP/axiom-fresh379-60.tsv" AXIOM_379_90_FILE="$RUNNER_TEMP/axiom-fresh379-90.tsv" AXIOM_378_60_FILE="$RUNNER_TEMP/axiom-fresh378-60.tsv" AXIOM_378_90_FILE="$RUNNER_TEMP/axiom-fresh378-90.tsv" AXIOM_377_60_FILE="$RUNNER_TEMP/axiom-fresh377-60.tsv" AXIOM_377_90_FILE="$RUNNER_TEMP/axiom-fresh377-90.tsv" AXIOM_376_60_FILE="$RUNNER_TEMP/axiom-fresh376-60.tsv" AXIOM_376_90_FILE="$RUNNER_TEMP/axiom-fresh376-90.tsv" AXIOM_370_FILE="$RUNNER_TEMP/axiom-fresh370.tsv" AXIOM_369_FILE="$RUNNER_TEMP/axiom-fresh369.tsv" AXIOM_368_FILE="$RUNNER_TEMP/axiom-fresh368.tsv" AXIOM_367_FILE="$RUNNER_TEMP/axiom-fresh367.tsv" AXIOM_366_FILE="$RUNNER_TEMP/axiom-fresh366.tsv" AXIOM_365_FILE="$RUNNER_TEMP/axiom-fresh365.tsv" AXIOM_364_FILE="$RUNNER_TEMP/axiom-fresh364.tsv" AXIOM_363_FILE="$RUNNER_TEMP/axiom-fresh363.tsv" AXIOM_362_FILE="$RUNNER_TEMP/axiom-fresh362.tsv" AXIOM_361_FILE="$RUNNER_TEMP/axiom-fresh361.tsv" AXIOM_360_FILE="$RUNNER_TEMP/axiom-fresh360.tsv" AXIOM_359_FILE="$RUNNER_TEMP/axiom-fresh359.tsv" AXIOM_358_FILE="$RUNNER_TEMP/axiom-fresh358.tsv" AXIOM_357_FILE="$RUNNER_TEMP/axiom-fresh357.tsv" AXIOM_356_FILE="$RUNNER_TEMP/axiom-fresh356.tsv" AXIOM_355_FILE="$RUNNER_TEMP/axiom-fresh355.tsv" AXIOM_354_FILE="$RUNNER_TEMP/axiom-fresh354.tsv" AXIOM_353_FILE="$RUNNER_TEMP/axiom-fresh353.tsv" AXIOM_352_FILE="$RUNNER_TEMP/axiom-fresh352.tsv" AXIOM_351_FILE="$RUNNER_TEMP/axiom-fresh351.tsv" AXIOM_350_FILE="$RUNNER_TEMP/axiom-fresh350.tsv" AXIOM_349_FILE="$RUNNER_TEMP/axiom-fresh349.tsv" AXIOM_348_FILE="$RUNNER_TEMP/axiom-fresh348.tsv" AXIOM_347_FILE="$RUNNER_TEMP/axiom-fresh347.tsv" AXIOM_346_FILE="$RUNNER_TEMP/axiom-fresh346.tsv" AXIOM_345_FILE="$RUNNER_TEMP/axiom-fresh345.tsv" AXIOM_344_FILE="$RUNNER_TEMP/axiom-fresh344.tsv" AXIOM_343_FILE="$RUNNER_TEMP/axiom-fresh343.tsv" AXIOM_342_FILE="$RUNNER_TEMP/axiom-fresh342.tsv" AXIOM_341_FILE="$RUNNER_TEMP/axiom-fresh341.tsv" AXIOM_339_FILE="$RUNNER_TEMP/axiom-fresh339.tsv" AXIOM_ECONOMIC_DIR="$PWD/build/economic-learning" AXIOM_329_FILE="$RUNNER_TEMP/axiom-fresh329.tsv" AXIOM_327_FILE="$RUNNER_TEMP/axiom-fresh327.tsv" AXIOM_322_FILE="$RUNNER_TEMP/axiom-fresh322.tsv" AXIOM_321_FILE="$RUNNER_TEMP/axiom-fresh321.tsv" AXIOM_320_FILE="$RUNNER_TEMP/axiom-fresh320.tsv" AXIOM_319_FILE="$RUNNER_TEMP/axiom-fresh319.tsv" AXIOM_318_FILE="$RUNNER_TEMP/axiom-fresh318.tsv" AXIOM_LATEST_FILE="$RUNNER_TEMP/axiom-fresh317.tsv" AXIOM_NEXT_FILE="$RUNNER_TEMP/axiom-fresh316.tsv" AXIOM_CURRENT_FILE="$RUNNER_TEMP/axiom-fresh315.tsv" AXIOM_RELEASE_FILE="$RUNNER_TEMP/axiom-fresh312.tsv" AXIOM_FRESH_FILE="$RUNNER_TEMP/axiom-fresh309.tsv" AXIOM_SOAK_FILE="$RUNNER_TEMP/axiom-soak.tsv" AXIOM_STRESS_FILE="$RUNNER_TEMP/axiom-stress.tsv" AXIOM_HOLDOUT_FILE="$RUNNER_TEMP/axiom-holdout.tsv" bash tests/run-host-tests.sh
+          else
+            AXIOM_477_60_FILE="$RUNNER_TEMP/axiom-fresh477-60.tsv" AXIOM_477_90_FILE="$RUNNER_TEMP/axiom-fresh477-90.tsv" AXIOM_476_60_FILE="$RUNNER_TEMP/axiom-fresh476-60.tsv" AXIOM_476_90_FILE="$RUNNER_TEMP/axiom-fresh476-90.tsv" AXIOM_475_60_FILE="$RUNNER_TEMP/axiom-fresh475-60.tsv" AXIOM_475_90_FILE="$RUNNER_TEMP/axiom-fresh475-90.tsv" AXIOM_474_60_FILE="$RUNNER_TEMP/axiom-fresh474-60.tsv" AXIOM_474_90_FILE="$RUNNER_TEMP/axiom-fresh474-90.tsv" AXIOM_473_60_FILE="$RUNNER_TEMP/axiom-fresh473-60.tsv" AXIOM_473_90_FILE="$RUNNER_TEMP/axiom-fresh473-90.tsv" AXIOM_472_60_FILE="$RUNNER_TEMP/axiom-fresh472-60.tsv" AXIOM_472_90_FILE="$RUNNER_TEMP/axiom-fresh472-90.tsv" AXIOM_471_60_FILE="$RUNNER_TEMP/axiom-fresh471-60.tsv" AXIOM_471_90_FILE="$RUNNER_TEMP/axiom-fresh471-90.tsv" AXIOM_470_60_FILE="$RUNNER_TEMP/axiom-fresh470-60.tsv" AXIOM_470_90_FILE="$RUNNER_TEMP/axiom-fresh470-90.tsv" AXIOM_469_60_FILE="$RUNNER_TEMP/axiom-fresh469-60.tsv" AXIOM_469_90_FILE="$RUNNER_TEMP/axiom-fresh469-90.tsv" AXIOM_468_60_FILE="$RUNNER_TEMP/axiom-fresh468-60.tsv" AXIOM_468_90_FILE="$RUNNER_TEMP/axiom-fresh468-90.tsv" AXIOM_467_60_FILE="$RUNNER_TEMP/axiom-fresh467-60.tsv" AXIOM_467_90_FILE="$RUNNER_TEMP/axiom-fresh467-90.tsv" AXIOM_466_60_FILE="$RUNNER_TEMP/axiom-fresh466-60.tsv" AXIOM_466_90_FILE="$RUNNER_TEMP/axiom-fresh466-90.tsv" AXIOM_465_60_FILE="$RUNNER_TEMP/axiom-fresh465-60.tsv" AXIOM_465_90_FILE="$RUNNER_TEMP/axiom-fresh465-90.tsv" AXIOM_464_60_FILE="$RUNNER_TEMP/axiom-fresh464-60.tsv" AXIOM_464_90_FILE="$RUNNER_TEMP/axiom-fresh464-90.tsv" AXIOM_463_60_FILE="$RUNNER_TEMP/axiom-fresh463-60.tsv" AXIOM_463_90_FILE="$RUNNER_TEMP/axiom-fresh463-90.tsv" AXIOM_462_60_FILE="$RUNNER_TEMP/axiom-fresh462-60.tsv" AXIOM_462_90_FILE="$RUNNER_TEMP/axiom-fresh462-90.tsv" AXIOM_461_60_FILE="$RUNNER_TEMP/axiom-fresh461-60.tsv" AXIOM_461_90_FILE="$RUNNER_TEMP/axiom-fresh461-90.tsv" AXIOM_460_60_FILE="$RUNNER_TEMP/axiom-fresh460-60.tsv" AXIOM_460_90_FILE="$RUNNER_TEMP/axiom-fresh460-90.tsv" AXIOM_459_60_FILE="$RUNNER_TEMP/axiom-fresh459-60.tsv" AXIOM_459_90_FILE="$RUNNER_TEMP/axiom-fresh459-90.tsv" AXIOM_458_60_FILE="$RUNNER_TEMP/axiom-fresh458-60.tsv" AXIOM_458_90_FILE="$RUNNER_TEMP/axiom-fresh458-90.tsv" AXIOM_457_60_FILE="$RUNNER_TEMP/axiom-fresh457-60.tsv" AXIOM_457_90_FILE="$RUNNER_TEMP/axiom-fresh457-90.tsv" AXIOM_456_60_FILE="$RUNNER_TEMP/axiom-fresh456-60.tsv" AXIOM_456_90_FILE="$RUNNER_TEMP/axiom-fresh456-90.tsv" AXIOM_455_60_FILE="$RUNNER_TEMP/axiom-fresh455-60.tsv" AXIOM_455_90_FILE="$RUNNER_TEMP/axiom-fresh455-90.tsv" AXIOM_454_60_FILE="$RUNNER_TEMP/axiom-fresh454-60.tsv" AXIOM_454_90_FILE="$RUNNER_TEMP/axiom-fresh454-90.tsv" AXIOM_453_60_FILE="$RUNNER_TEMP/axiom-fresh453-60.tsv" AXIOM_453_90_FILE="$RUNNER_TEMP/axiom-fresh453-90.tsv" AXIOM_452_60_FILE="$RUNNER_TEMP/axiom-fresh452-60.tsv" AXIOM_452_90_FILE="$RUNNER_TEMP/axiom-fresh452-90.tsv" AXIOM_451_60_FILE="$RUNNER_TEMP/axiom-fresh451-60.tsv" AXIOM_451_90_FILE="$RUNNER_TEMP/axiom-fresh451-90.tsv" AXIOM_450_60_FILE="$RUNNER_TEMP/axiom-fresh450-60.tsv" AXIOM_450_90_FILE="$RUNNER_TEMP/axiom-fresh450-90.tsv" AXIOM_449_60_FILE="$RUNNER_TEMP/axiom-fresh449-60.tsv" AXIOM_449_90_FILE="$RUNNER_TEMP/axiom-fresh449-90.tsv" AXIOM_448_60_FILE="$RUNNER_TEMP/axiom-fresh448-60.tsv" AXIOM_448_90_FILE="$RUNNER_TEMP/axiom-fresh448-90.tsv" AXIOM_447_60_FILE="$RUNNER_TEMP/axiom-fresh447-60.tsv" AXIOM_447_90_FILE="$RUNNER_TEMP/axiom-fresh447-90.tsv" AXIOM_446_60_FILE="$RUNNER_TEMP/axiom-fresh446-60.tsv" AXIOM_446_90_FILE="$RUNNER_TEMP/axiom-fresh446-90.tsv" AXIOM_445_60_FILE="$RUNNER_TEMP/axiom-fresh445-60.tsv" AXIOM_445_90_FILE="$RUNNER_TEMP/axiom-fresh445-90.tsv" AXIOM_444_60_FILE="$RUNNER_TEMP/axiom-fresh444-60.tsv" AXIOM_444_90_FILE="$RUNNER_TEMP/axiom-fresh444-90.tsv" AXIOM_443_60_FILE="$RUNNER_TEMP/axiom-fresh443-60.tsv" AXIOM_443_90_FILE="$RUNNER_TEMP/axiom-fresh443-90.tsv" AXIOM_442_60_FILE="$RUNNER_TEMP/axiom-fresh442-60.tsv" AXIOM_442_90_FILE="$RUNNER_TEMP/axiom-fresh442-90.tsv" AXIOM_441_60_FILE="$RUNNER_TEMP/axiom-fresh441-60.tsv" AXIOM_441_90_FILE="$RUNNER_TEMP/axiom-fresh441-90.tsv" AXIOM_440_60_FILE="$RUNNER_TEMP/axiom-fresh440-60.tsv" AXIOM_440_90_FILE="$RUNNER_TEMP/axiom-fresh440-90.tsv" AXIOM_439_60_FILE="$RUNNER_TEMP/axiom-fresh439-60.tsv" AXIOM_439_90_FILE="$RUNNER_TEMP/axiom-fresh439-90.tsv" AXIOM_438_60_FILE="$RUNNER_TEMP/axiom-fresh438-60.tsv" AXIOM_438_90_FILE="$RUNNER_TEMP/axiom-fresh438-90.tsv" AXIOM_437_60_FILE="$RUNNER_TEMP/axiom-fresh437-60.tsv" AXIOM_437_90_FILE="$RUNNER_TEMP/axiom-fresh437-90.tsv" AXIOM_436_60_FILE="$RUNNER_TEMP/axiom-fresh436-60.tsv" AXIOM_436_90_FILE="$RUNNER_TEMP/axiom-fresh436-90.tsv" AXIOM_435_60_FILE="$RUNNER_TEMP/axiom-fresh435-60.tsv" AXIOM_435_90_FILE="$RUNNER_TEMP/axiom-fresh435-90.tsv" AXIOM_434_60_FILE="$RUNNER_TEMP/axiom-fresh434-60.tsv" AXIOM_434_90_FILE="$RUNNER_TEMP/axiom-fresh434-90.tsv" AXIOM_433_60_FILE="$RUNNER_TEMP/axiom-fresh433-60.tsv" AXIOM_433_90_FILE="$RUNNER_TEMP/axiom-fresh433-90.tsv" AXIOM_432_60_FILE="$RUNNER_TEMP/axiom-fresh432-60.tsv" AXIOM_432_90_FILE="$RUNNER_TEMP/axiom-fresh432-90.tsv" AXIOM_431_60_FILE="$RUNNER_TEMP/axiom-fresh431-60.tsv" AXIOM_431_90_FILE="$RUNNER_TEMP/axiom-fresh431-90.tsv" AXIOM_430_60_FILE="$RUNNER_TEMP/axiom-fresh430-60.tsv" AXIOM_430_90_FILE="$RUNNER_TEMP/axiom-fresh430-90.tsv" AXIOM_429_60_FILE="$RUNNER_TEMP/axiom-fresh429-60.tsv" AXIOM_429_90_FILE="$RUNNER_TEMP/axiom-fresh429-90.tsv" AXIOM_428_60_FILE="$RUNNER_TEMP/axiom-fresh428-60.tsv" AXIOM_428_90_FILE="$RUNNER_TEMP/axiom-fresh428-90.tsv" AXIOM_427_60_FILE="$RUNNER_TEMP/axiom-fresh427-60.tsv" AXIOM_427_90_FILE="$RUNNER_TEMP/axiom-fresh427-90.tsv" AXIOM_426_60_FILE="$RUNNER_TEMP/axiom-fresh426-60.tsv" AXIOM_426_90_FILE="$RUNNER_TEMP/axiom-fresh426-90.tsv" AXIOM_425_60_FILE="$RUNNER_TEMP/axiom-fresh425-60.tsv" AXIOM_425_90_FILE="$RUNNER_TEMP/axiom-fresh425-90.tsv" AXIOM_MULTI_MARKET=1 AXIOM_391_60_FILE="$RUNNER_TEMP/axiom-fresh391-60.tsv" AXIOM_391_90_FILE="$RUNNER_TEMP/axiom-fresh391-90.tsv" AXIOM_390_60_FILE="$RUNNER_TEMP/axiom-fresh390-60.tsv" AXIOM_390_90_FILE="$RUNNER_TEMP/axiom-fresh390-90.tsv" AXIOM_389_60_FILE="$RUNNER_TEMP/axiom-fresh389-60.tsv" AXIOM_389_90_FILE="$RUNNER_TEMP/axiom-fresh389-90.tsv" AXIOM_388_60_FILE="$RUNNER_TEMP/axiom-fresh388-60.tsv" AXIOM_388_90_FILE="$RUNNER_TEMP/axiom-fresh388-90.tsv" AXIOM_387_60_FILE="$RUNNER_TEMP/axiom-fresh387-60.tsv" AXIOM_387_90_FILE="$RUNNER_TEMP/axiom-fresh387-90.tsv" AXIOM_SOAK_FILE="$RUNNER_TEMP/axiom-soak.tsv" AXIOM_STRESS_FILE="$RUNNER_TEMP/axiom-stress.tsv" AXIOM_HOLDOUT_FILE="$RUNNER_TEMP/axiom-holdout.tsv" AXIOM_ECONOMIC_DIR="$PWD/build/economic-learning" bash tests/run-host-tests.sh
+          fi
+      - run: python3 -m unittest discover -s tests -p "test_mobile_*.py"
+      - name: Current release independent 60 and 90 day paper replay
+        run: |
+          set -euo pipefail
+          mkdir -p build/economic-learning
+          for days in 60 90; do
+            tape="$RUNNER_TEMP/axiom-fresh482-$days.tsv"
+            python3 tools/generate_regime_history_v347.py "$tape" --seed "4820$days" --days "$days" --gap-stress
+            bash tests/run-host-tests.sh --historical-paper "$tape" BTCUSDT | tee "build/economic-learning/primary-482-$days.log"
+          done
+          python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP/axiom-fresh482-60.tsv" "$RUNNER_TEMP/axiom-fresh482-90.tsv" --out build/economic-learning/cost-hurdle-482.json
+          python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh482-60.tsv" "$RUNNER_TEMP/axiom-fresh482-90.tsv" --micro --out build/economic-learning/micro-482.json
+      - name: Build 483 matched fee and minimum sensitivity (research only)
+        run: |
+          set -euo pipefail
+          mkdir -p build/economic-learning
+          for days in 60 90; do
+            tape="$RUNNER_TEMP/axiom-fresh483-$days.tsv"
+            python3 tools/generate_regime_history_v347.py "$tape" --seed "4830$days" --days "$days" --gap-stress
+            bash tests/run-host-tests.sh --historical-paper "$tape" BTCUSDT | tee "build/economic-learning/primary-483-$days.log"
+          done
+          python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP/axiom-fresh483-60.tsv" "$RUNNER_TEMP/axiom-fresh483-90.tsv" --out build/economic-learning/cost-hurdle-483.json
+          python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh483-60.tsv" "$RUNNER_TEMP/axiom-fresh483-90.tsv" --micro --out build/economic-learning/micro-483.json
+      - name: Build 484 matched fee and minimum sensitivity (research only)
+        run: |
+          set -euo pipefail
+          mkdir -p build/economic-learning
+          for days in 60 90; do
+            tape="$RUNNER_TEMP/axiom-fresh484-$days.tsv"
+            python3 tools/generate_regime_history_v347.py "$tape" --seed "4840$days" --days "$days" --gap-stress
+            bash tests/run-host-tests.sh --historical-paper "$tape" BTCUSDT | tee "build/economic-learning/primary-484-$days.log"
+          done
+          python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP/axiom-fresh484-60.tsv" "$RUNNER_TEMP/axiom-fresh484-90.tsv" --out build/economic-learning/cost-hurdle-484.json
+          python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh484-60.tsv" "$RUNNER_TEMP/axiom-fresh484-90.tsv" --micro --out build/economic-learning/micro-484.json
+      - name: Build 485 matched fee and minimum sensitivity (research only)
+        run: |
+          set -euo pipefail
+          mkdir -p build/economic-learning
+          for days in 60 90; do
+            tape="$RUNNER_TEMP/axiom-fresh485-$days.tsv"
+            python3 tools/generate_regime_history_v347.py "$tape" --seed "4850$days" --days "$days" --gap-stress
+            bash tests/run-host-tests.sh --historical-paper "$tape" BTCUSDT | tee "build/economic-learning/primary-485-$days.log"
+            bash tests/run-host-tests.sh --frequency-paper "$tape" BTCUSDT | tee "build/economic-learning/frequency-485-$days.log"
+          done
+          python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP/axiom-fresh485-60.tsv" "$RUNNER_TEMP/axiom-fresh485-90.tsv" --out build/economic-learning/cost-hurdle-485.json
+          python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh485-60.tsv" "$RUNNER_TEMP/axiom-fresh485-90.tsv" --micro --out build/economic-learning/micro-485.json
+          python3 tools/compare_matched_passive.py --pair "$RUNNER_TEMP/axiom-fresh485-60.tsv" build/economic-learning/frequency-485-60.log --pair "$RUNNER_TEMP/axiom-fresh485-90.tsv" build/economic-learning/frequency-485-90.log --out build/economic-learning/passive-485.json
+          python3 tools/compare_frequency_cohorts.py build/economic-learning/frequency-485-60.log build/economic-learning/frequency-485-90.log --out build/economic-learning/cadence-485.json
+      - name: Build 486 matched fee and minimum sensitivity (research only)
+        run: |
+          set -euo pipefail
+          mkdir -p build/economic-learning
+          for days in 60 90; do
+            tape="$RUNNER_TEMP/axiom-fresh486-$days.tsv"
+            python3 tools/generate_regime_history_v347.py "$tape" --seed "4860$days" --days "$days" --gap-stress
+            bash tests/run-host-tests.sh --historical-paper "$tape" BTCUSDT | tee "build/economic-learning/primary-486-$days.log"
+            bash tests/run-host-tests.sh --frequency-paper "$tape" BTCUSDT | tee "build/economic-learning/frequency-486-$days.log"
+          done
+          python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP/axiom-fresh486-60.tsv" "$RUNNER_TEMP/axiom-fresh486-90.tsv" --out build/economic-learning/cost-hurdle-486.json
+          python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh486-60.tsv" "$RUNNER_TEMP/axiom-fresh486-90.tsv" --micro --out build/economic-learning/micro-486.json
+          python3 tools/compare_matched_passive.py --pair "$RUNNER_TEMP/axiom-fresh486-60.tsv" build/economic-learning/frequency-486-60.log --pair "$RUNNER_TEMP/axiom-fresh486-90.tsv" build/economic-learning/frequency-486-90.log --out build/economic-learning/passive-486.json
+          python3 tools/compare_frequency_cohorts.py build/economic-learning/frequency-486-60.log build/economic-learning/frequency-486-90.log --out build/economic-learning/cadence-486.json
+      - name: Matched four-window cadence robustness (research only)
+        run: |
+          python3 tools/compare_frequency_cohorts.py build/economic-learning/frequency-{485,486}-{60,90}.log --out build/economic-learning/cadence-cohort-486.json
+          python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP"/axiom-fresh{485,486}-{60,90}.tsv --out build/economic-learning/cost-cohort-486.json
+      - name: Build 491 matched final research windows (offline, not profit approval)
+        run: |
+          set -euo pipefail
+          mkdir -p build/economic-learning
+          for days in 60 90; do
+            tape="$RUNNER_TEMP/axiom-fresh491-$days.tsv"
+            python3 tools/generate_regime_history_v347.py "$tape" --seed "4910$days" --days "$days" --gap-stress
+            bash tests/run-host-tests.sh --historical-paper "$tape" BTCUSDT | tee "build/economic-learning/primary-491-$days.log"
+            bash tests/run-host-tests.sh --frequency-paper "$tape" BTCUSDT | tee "build/economic-learning/frequency-491-$days.log"
+          done
+          python3 tools/compare_frequency_cohorts.py build/economic-learning/frequency-{485,486,491}-{60,90}.log --out build/economic-learning/cadence-cohort-491.json
+          python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP"/axiom-fresh{485,486,491}-{60,90}.tsv --out build/economic-learning/cost-cohort-491.json
+          python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh491-60.tsv" "$RUNNER_TEMP/axiom-fresh491-90.tsv" --micro --out build/economic-learning/micro-491.json
+      - name: Build 496 matched research and cash benchmark (offline, not profit approval)
+        run: |
+          set -euo pipefail
+          mkdir -p build/economic-learning
+          for days in 60 90; do
+            tape="$RUNNER_TEMP/axiom-fresh496-$days.tsv"
+            python3 tools/generate_regime_history_v347.py "$tape" --seed "4960$days" --days "$days" --gap-stress
+            bash tests/run-host-tests.sh --historical-paper "$tape" BTCUSDT | tee "build/economic-learning/primary-496-$days.log"
+            bash tests/run-host-tests.sh --frequency-paper "$tape" BTCUSDT | tee "build/economic-learning/frequency-496-$days.log"
+          done
+          python3 tools/compare_frequency_cohorts.py build/economic-learning/frequency-{485,486,491,496}-{60,90}.log --out build/economic-learning/cadence-cohort-496.json
+          python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh496-60.tsv" "$RUNNER_TEMP/axiom-fresh496-90.tsv" --micro --out build/economic-learning/micro-496.json
+          python3 tools/compare_matched_passive.py --pair "$RUNNER_TEMP/axiom-fresh496-60.tsv" build/economic-learning/frequency-496-60.log --pair "$RUNNER_TEMP/axiom-fresh496-90.tsv" build/economic-learning/frequency-496-90.log --out build/economic-learning/passive-496.json
+      - name: Build 501 matched ten-window research (offline, not profit approval)
+        run: |
+          set -euo pipefail
+          mkdir -p build/economic-learning
+          for days in 60 90; do
+            tape="$RUNNER_TEMP/axiom-fresh501-$days.tsv"
+            python3 tools/generate_regime_history_v347.py "$tape" --seed "5010$days" --days "$days" --gap-stress
+            bash tests/run-host-tests.sh --historical-paper "$tape" BTCUSDT | tee "build/economic-learning/primary-501-$days.log"
+            bash tests/run-host-tests.sh --frequency-paper "$tape" BTCUSDT | tee "build/economic-learning/frequency-501-$days.log"
+          done
+          python3 tools/compare_frequency_cohorts.py build/economic-learning/frequency-{485,486,491,496,501}-{60,90}.log --out build/economic-learning/cadence-cohort-501.json
+          python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh501-60.tsv" "$RUNNER_TEMP/axiom-fresh501-90.tsv" --micro --out build/economic-learning/micro-501.json
+          python3 tools/compare_matched_passive.py --pair "$RUNNER_TEMP/axiom-fresh501-60.tsv" build/economic-learning/frequency-501-60.log --pair "$RUNNER_TEMP/axiom-fresh501-90.tsv" build/economic-learning/frequency-501-90.log --out build/economic-learning/passive-501.json
+      - name: Solana simulated exposure comparison (offline)
+        run: |
+          mkdir -p build/economic-learning
+          python3 tools/compare_solana_exposure.py --out build/economic-learning/solana-exposure-481.json
+      - name: Fixed capped trend cohort (synthetic, research only)
+        run: |
+          mkdir -p build/economic-learning
+          python3 tools/compare_trend_cohorts.py "$RUNNER_TEMP"/axiom-fresh41{0,1,2,3,4,5,6}-{60,90}.tsv --out build/economic-learning/trend-cohorts-416.json
+          python3 tools/audit_trend_causality.py "$RUNNER_TEMP/axiom-fresh417-60.tsv" "$RUNNER_TEMP/axiom-fresh417-90.tsv" --out build/economic-learning/trend-causality-417.json
+          python3 tools/compare_trend_cohorts.py "$RUNNER_TEMP"/axiom-fresh41{0,1,2,3,4,5,6,7,8}-{60,90}.tsv --out build/economic-learning/trend-cohorts-418.json
+          python3 tools/compare_trend_cohorts.py "$RUNNER_TEMP"/axiom-fresh41{0,1,2,3,4,5,6,7,8,9}-{60,90}.tsv --out build/economic-learning/trend-cohorts-419.json
+          python3 tools/compare_fixed_holdout.py --train "$RUNNER_TEMP"/axiom-fresh41{0,1,2,3,4,5,6,7,8}-{60,90}.tsv --holdout "$RUNNER_TEMP"/axiom-fresh419-{60,90}.tsv --out build/economic-learning/fixed-holdout-419.json
+          python3 tools/compare_confirmed_trend.py --train "$RUNNER_TEMP"/axiom-fresh41{0,1,2,3,4,5,6,7,8,9}-{60,90}.tsv --holdout "$RUNNER_TEMP"/axiom-fresh420-{60,90}.tsv --out build/economic-learning/confirmed-trend-420.json
+          python3 tools/compare_confirmed_trend.py --train "$RUNNER_TEMP"/axiom-fresh41{0,1,2,3,4,5,6,7,8,9}-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh420-{60,90}.tsv --holdout "$RUNNER_TEMP"/axiom-fresh421-{60,90}.tsv --enforce-minimum-exit --out build/economic-learning/confirmed-trend-421.json
+          python3 tools/compare_confirmed_trend.py --train "$RUNNER_TEMP"/axiom-fresh41{0,1,2,3,4,5,6,7,8,9}-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh420-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh421-{60,90}.tsv --holdout "$RUNNER_TEMP"/axiom-fresh422-{60,90}.tsv --enforce-minimum-exit --out build/economic-learning/confirmed-trend-422.json
+          python3 tools/compare_confirmed_trend.py --train "$RUNNER_TEMP"/axiom-fresh41{0,1,2,3,4,5,6,7,8,9}-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh420-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh421-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh422-{60,90}.tsv --holdout "$RUNNER_TEMP"/axiom-fresh423-{60,90}.tsv --enforce-minimum-exit --out build/economic-learning/confirmed-trend-423.json
+          python3 tools/compare_confirmed_trend.py --train "$RUNNER_TEMP"/axiom-fresh41{0,1,2,3,4,5,6,7,8,9}-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh420-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh421-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh422-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh423-{60,90}.tsv --holdout "$RUNNER_TEMP"/axiom-fresh424-{60,90}.tsv --enforce-minimum-exit --out build/economic-learning/confirmed-trend-424.json
+          python3 tools/compare_confirmed_trend.py --train "$RUNNER_TEMP"/axiom-fresh41{0,1,2,3,4,5,6,7,8,9}-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh420-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh421-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh422-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh423-{60,90}.tsv "$RUNNER_TEMP"/axiom-fresh424-{60,90}.tsv --holdout "$RUNNER_TEMP"/axiom-fresh425-{60,90}.tsv --enforce-minimum-exit --out build/economic-learning/confirmed-trend-425.json
+          python3 tools/compare_frequency_cohorts.py build/economic-learning/frequency-{425,426,427}-{60,90}.log --out build/economic-learning/frequency-paired-427.json
+          python3 tools/compare_veto_learning.py build/economic-learning/frequency-{425,426,427}-{60,90}.log --out build/economic-learning/veto-learning-427.json
+          python3 tools/compare_veto_learning.py build/economic-learning/frequency-428-{60,90}.log --challengers --out build/economic-learning/veto-challenger-428.json
+          python3 tools/compare_veto_learning.py build/economic-learning/frequency-429-{60,90}.log --adaptive --out build/economic-learning/veto-adaptive-429.json
+          python3 tools/compare_veto_learning.py build/economic-learning/frequency-{428,429}-{60,90}.log --challengers --out build/economic-learning/veto-challenger-429.json
+          python3 tools/compare_veto_learning.py build/economic-learning/frequency-430-{60,90}.log --adaptive --regime-payoff --out build/economic-learning/veto-payoff-430.json
+          python3 tools/compare_isolated_payoff.py build/economic-learning/frequency-431-{60,90}.log --out build/economic-learning/isolated-431.json
+      - name: Fixed slow-trend research comparison
+        run: |
+          mkdir -p build/economic-learning
+          python3 tools/compare_slow_trend.py "$RUNNER_TEMP/axiom-fresh351.tsv" "$RUNNER_TEMP/axiom-fresh352.tsv" --out build/economic-learning/slow-trend-research.json
+          python3 tools/compare_economic_neural.py "$RUNNER_TEMP/axiom-fresh354.tsv" "$RUNNER_TEMP/axiom-fresh355.tsv" "$RUNNER_TEMP/axiom-fresh358.tsv" "$RUNNER_TEMP/axiom-fresh359.tsv" --out build/economic-learning/economic-neural-research.json
+          python3 tools/compare_economic_neural.py "$RUNNER_TEMP/axiom-fresh358.tsv" "$RUNNER_TEMP/axiom-fresh359.tsv" --residual --out build/economic-learning/residual-neural.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AXIOM-economic-learning
+          path: axiom-source/build/economic-learning/
+          if-no-files-found: warn
+      - name: Optional authenticated Bybit Demo check (manual only)
+        if: github.event_name == 'workflow_dispatch' && inputs.demo_mode != 'off'
+        timeout-minutes: 5
+        env:
+          AXIOM_DEMO_API_KEY: ${{ secrets.AXIOM_DEMO_API_KEY }}
+          AXIOM_DEMO_API_SECRET: ${{ secrets.AXIOM_DEMO_API_SECRET }}
+          AXIOM_DEMO_MODE: ${{ inputs.demo_mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/demo-api
+          case "$AXIOM_DEMO_MODE" in
+            preflight) python3 tools/bybit_demo_smoke.py | tee build/demo-api/report.log ;;
+            roundtrip) python3 tools/bybit_demo_smoke.py --execute-demo | tee build/demo-api/report.log ;;
+            *) echo 'Invalid Demo mode'; exit 1 ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.demo_mode != 'off'
+        with:
+          name: AXIOM-Bybit-demo-api-evidence
+          path: axiom-source/build/demo-api/
+          if-no-files-found: warn
+      - name: Public Bybit historical paper replay
+        timeout-minutes: 25
+        env:
+          HISTORY_DAYS: ${{ inputs.history_days || '60' }}
+        run: |
+          set -euo pipefail
+          case "$HISTORY_DAYS" in 60|90) ;; *) exit 1;; esac
+          mkdir -p build/historical-paper
+          echo 'NOT COMPLETED' > build/historical-paper/status.txt
+          history_ready=0
+          input_kind=direct
+          # A previously collected public tape can be supplied from a permitted device/network.
+          # Its checksum/format can be verified, but the origin is not independently authenticated.
+          supplied="$GITHUB_WORKSPACE/bybit-history"
+          if [ -e "$supplied" ] || [ -L "$supplied" ]; then
+            input_kind=supplied
+            test -d "$supplied" && test ! -L "$supplied"
+            for name in BTCUSDT.tsv BTCUSDT.tsv.json; do
+              test -f "$supplied/$name" && test ! -L "$supplied/$name"
+            done
+            test "$(wc -c < "$supplied/BTCUSDT.tsv")" -le 32000000
+            test "$(wc -c < "$supplied/BTCUSDT.tsv.json")" -le 65536
+            cp "$supplied/BTCUSDT.tsv" "$supplied/BTCUSDT.tsv.json" build/historical-paper/
+            echo 'SUPPLIED PUBLIC HISTORY - ORIGIN NOT INDEPENDENTLY AUTHENTICATED' > build/historical-paper/fetch.log
+            history_ready=1
+          elif python3 tools/fetch_bybit_history.py --resume --symbol BTCUSDT --days "$HISTORY_DAYS" --out build/historical-paper/BTCUSDT.tsv 2>&1 | tee build/historical-paper/fetch.log; then
+            history_ready=1
+          fi
+          if [ "$history_ready" = 1 ]; then
+            python3 -c 'import sys; sys.path.insert(0,"tools"); from fetch_bybit_history import verify_archive; print(verify_archive("build/historical-paper/BTCUSDT.tsv","BTCUSDT",days=int(__import__("os").environ["HISTORY_DAYS"]),require_server_time=True))' > build/historical-paper/verified-manifest.txt
+            AXIOM_HISTORICAL_ECONOMIC_DIR="$PWD/build/historical-paper/economic-learning" bash tests/run-host-tests.sh --historical-paper build/historical-paper/BTCUSDT.tsv BTCUSDT 2>&1 | tee build/historical-paper/replay.log
+            python3 tools/compare_paper_replay.py build/historical-paper/replay.log --out build/historical-paper/comparison.json --require-lab --require-policy
+            bash tests/run-host-tests.sh --frequency-paper build/historical-paper/BTCUSDT.tsv BTCUSDT 2>&1 | tee build/historical-paper/frequency-437.log
+            python3 tools/compare_matched_passive.py --pair build/historical-paper/BTCUSDT.tsv build/historical-paper/frequency-437.log --out build/historical-paper/matched-passive-437.json
+            python3 tools/compare_slow_trend.py build/historical-paper/BTCUSDT.tsv --out build/historical-paper/slow-trend-research.json
+            python3 tools/compare_economic_neural.py build/historical-paper/BTCUSDT.tsv --out build/historical-paper/economic-neural-research.json
+            python3 tools/compare_economic_neural.py build/historical-paper/BTCUSDT.tsv --residual --out build/historical-paper/residual-neural.json
+            python3 tools/compare_cost_benchmark.py build/historical-paper/BTCUSDT.tsv --out build/historical-paper/cost-benchmark-379.json
+            if [ "$input_kind" = supplied ]; then
+              echo 'SUPPLIED CANDLE REPLAY COMPLETED - ORIGIN NOT INDEPENDENTLY AUTHENTICATED - NOT LIVE EXECUTION' > build/historical-paper/status.txt
+            else
+              echo 'CANDLE REPLAY COMPLETED - NOT LIVE EXECUTION' > build/historical-paper/status.txt
+            fi
+          else
+            echo 'DATA FETCH FAILED - NO HISTORICAL RESULT' > build/historical-paper/status.txt
+            echo '::warning::Public Bybit historical data unavailable; no historical profitability evidence.'
+          fi
+      - name: Public Bybit ETH and SOL independent historical cost benchmark
+        timeout-minutes: 25
+        env:
+          HISTORY_DAYS: ${{ inputs.history_days || '60' }}
+        run: |
+          set -euo pipefail
+          case "$HISTORY_DAYS" in 60|90) ;; *) exit 1;; esac
+          end_args=()
+          if [ -s build/historical-paper/verified-manifest.txt ]; then
+            end_ms=$(python3 -c 'import json; print(json.load(open("build/historical-paper/BTCUSDT.tsv.json"))["last"])')
+            end_args=(--end-ms "$end_ms")
+          fi
+          for symbol in ETHUSDT SOLUSDT; do
+            dir="build/historical-paper/$symbol"
+            mkdir -p "$dir"
+            echo 'NOT COMPLETED' > "$dir/status.txt"
+            if timeout 9m python3 tools/fetch_bybit_history.py --resume --symbol "$symbol" --days "$HISTORY_DAYS" "${end_args[@]}" --out "$dir/history.tsv" > "$dir/fetch.log" 2>&1; then
+              python3 -c 'import sys; sys.path.insert(0,"tools"); from fetch_bybit_history import verify_archive; print(verify_archive(sys.argv[1],sys.argv[2],days=int(__import__("os").environ["HISTORY_DAYS"]),require_server_time=True))' "$dir/history.tsv" "$symbol" > "$dir/verified-manifest.txt"
+              python3 tools/compare_cost_benchmark.py "$dir/history.tsv" --out "$dir/cost-benchmark.json"
+              echo 'PUBLIC CANDLE BENCHMARK COMPLETED - NOT LIVE EXECUTION' > "$dir/status.txt"
+            else
+              echo 'DATA FETCH FAILED - NO HISTORICAL RESULT' > "$dir/status.txt"
+              echo "::warning::$symbol historical data unavailable"
+            fi
+          done
+      - name: Synchronized public Bybit shared-wallet replay
+        timeout-minutes: 20
+        env:
+          HISTORY_DAYS: ${{ inputs.history_days || '60' }}
+        run: |
+          set -euo pipefail
+          root=build/historical-paper
+          echo 'NOT COMPLETED - NO SHARED-WALLET RESULT' > "$root/multi-status.txt"
+          if [ -s "$root/verified-manifest.txt" ] && [ -s "$root/ETHUSDT/verified-manifest.txt" ] && [ -s "$root/SOLUSDT/verified-manifest.txt" ]; then
+            # Compare the fixed research strategy on verified-format public tapes, not venue fills.
+            python3 tools/compare_verified_markets.py --btcusdt "$root/BTCUSDT.tsv" --ethusdt "$root/ETHUSDT/history.tsv" --solusdt "$root/SOLUSDT/history.tsv" --days "${HISTORY_DAYS}" --out "$root/adaptive-neural-456.json"
+            python3 tools/compare_trend_cohorts.py "$root/BTCUSDT.tsv" "$root/ETHUSDT/history.tsv" "$root/SOLUSDT/history.tsv" --out "$root/trend-cohorts-419.json"
+            AXIOM_REPLAY_LAB_POLICY=1 bash tests/run-host-tests.sh --multi-market 5 "BTCUSDT=$root/BTCUSDT.tsv" "ETHUSDT=$root/ETHUSDT/history.tsv" "SOLUSDT=$root/SOLUSDT/history.tsv" | tee "$root/multi-market-392.log"
+            echo 'SYNCHRONIZED CANDLE REPLAY WITH LAB POLICY AND PAIRED AI - MODELED BOOKS, NOT LIVE EXECUTION; BTC ORIGIN SEE status.txt' > "$root/multi-status.txt"
+          else
+            echo 'MISSING VERIFIED TAPES - NO SHARED-WALLET RESULT' > "$root/multi-status.txt"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AXIOM-Bybit-historical-paper
+          path: axiom-source/build/historical-paper/
+          if-no-files-found: warn
+      - name: Require direct historical replay when explicitly requested
+        if: github.event_name == 'workflow_dispatch' && inputs.require_history == true
+        run: grep -Fx 'CANDLE REPLAY COMPLETED - NOT LIVE EXECUTION' build/historical-paper/status.txt
+  build:
+    needs: [mobile-core-tests]
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: axiom-source
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare AXIOM source from archive
+        working-directory: .
+        run: |
+          set -euo pipefail
+          python3 - <<'AXIOM_SOURCE_PY'
+          from pathlib import Path, PurePosixPath
+          import re, shutil, stat, zipfile
+          
+          root = Path.cwd()
+          source = root / 'axiom-source'
+          archive = root / 'axiom.zip'
+          required = ('settings.gradle.kts','build.gradle.kts','gradle.properties','app/build.gradle.kts',
+                      'app/src/main/AndroidManifest.xml','tests/run-host-tests.sh','tests/apk_gate.py',
+                      'tests/run-device-acceptance.sh','tests/device_gate.py','tests/emulator-smoke.sh','tests/production_evidence.py')
+          if source.exists() or source.is_symlink():
+              raise SystemExit('::error::Reserved axiom-source path already exists. Use axiom.zip or unpacked project root.')
+          source.mkdir()
+          if archive.is_file() and not archive.is_symlink():
+              with zipfile.ZipFile(archive) as z:
+                  entries = z.infolist()
+                  if not entries or len(entries) > 5000 or sum(i.file_size for i in entries) > 128*1024*1024:
+                      raise SystemExit('::error::Invalid axiom.zip size or entry count.')
+                  seen = set()
+                  directory_entries = set()
+                  for i in entries:
+                      name = i.filename.rstrip('/')
+                      parts = name.split('/')
+                      if not name or '\\' in name or any(p in ('', '.', '..') for p in parts) or ':' in parts[0] or PurePosixPath(name).is_absolute() or name in seen or stat.S_ISLNK(i.external_attr >> 16) or i.flag_bits & 1:
+                          raise SystemExit('::error::Unsafe, duplicate or encrypted ZIP entry.')
+                      seen.add(name)
+                      if i.is_dir(): directory_entries.add(name)
+                  for name in seen:
+                      parts = name.split('/')
+                      for j in range(1,len(parts)):
+                          parent = '/'.join(parts[:j])
+                          if parent in seen and parent not in directory_entries:
+                              raise SystemExit('::error::ZIP file blocks a directory path.')
+                  z.extractall(source)  # CRC is verified by ZipFile while reading each entry.
+              print('Prepared source from axiom.zip')
+          elif not archive.exists() and not archive.is_symlink() and all((root/p).is_file() for p in required):
+              # Also support repositories that commit the extracted project, never merge two layouts.
+              for name in ('app','tests','docs','tools','previews','.github'):
+                  p = root/name
+                  if p.is_dir():
+                      shutil.copytree(p, source/name, ignore=shutil.ignore_patterns('build','.gradle','__pycache__','*.pyc','*.keystore','*.jks','local.properties'))
+              for name in ('settings.gradle.kts','build.gradle.kts','gradle.properties','README.md','.gitignore'):
+                  if (root/name).is_file(): shutil.copy2(root/name,source/name)
+              print('Prepared source from extracted repository')
+          else:
+              raise SystemExit('::error::Upload axiom.zip to repository root, beside .github/workflows/android.yml.')
+          missing = [p for p in required if not (source/p).is_file()]
+          if missing:
+              raise SystemExit('::error::Incomplete source archive (expected project root): '+', '.join(missing))
+          gradle = (source/'app/build.gradle.kts').read_text(encoding='utf-8')
+          if not re.search(r'\bversionCode\s*=\s*501\b', gradle) or not re.search(r'\bversionName\s*=\s*"32\.1\.0"', gradle):
+              raise SystemExit('::error::Version mismatch. Upload v32.1.0 axiom.zip and android.yml together, then run again.')
+          if not list((source/'tests').glob('test_mobile_*.py')):
+              raise SystemExit('::error::Python tests missing from source.')
+          print('AXIOM v32.1.0 source layout verified; test/build paths ready.')
+          AXIOM_SOURCE_PY
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Restore existing debug signing key (optional)
+        id: signing-key
+        env:
+          AXIOM_DEBUG_KEYSTORE_B64: ${{ secrets.AXIOM_DEBUG_KEYSTORE_B64 }}
+          AXIOM_SIGNER_SHA256: ${{ vars.AXIOM_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$AXIOM_DEBUG_KEYSTORE_B64" ]; then
+            key_dir="$RUNNER_TEMP/axiom-signing"
+            mkdir -p "$key_dir"
+            chmod 700 "$key_dir"
+            key_path="$key_dir/debug.keystore"
+            printf '%s' "$AXIOM_DEBUG_KEYSTORE_B64" | base64 --decode > "$key_path"
+            chmod 600 "$key_path"
+            keytool -list -keystore "$key_path" -storepass android -alias androiddebugkey >/dev/null
+            mkdir -p build
+            keytool -exportcert -keystore "$key_path" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1 > build/expected-cert.txt
+            if [ -n "$AXIOM_SIGNER_SHA256" ]; then
+              expected="$(printf '%s' "$AXIOM_SIGNER_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+              test "$expected" = "$(cat build/expected-cert.txt)" || { echo '::error::Signing certificate differs from repository pin.'; exit 1; }
+            fi
+            printf 'AXIOM_DEBUG_KEYSTORE_PATH=%s\n' "$key_path" >> "$GITHUB_ENV"
+            echo "kind=configured-key" >> "$GITHUB_OUTPUT"
+          else
+            if [ -n "$AXIOM_SIGNER_SHA256" ]; then echo '::error::Pinned signer requires the existing keystore secret.'; exit 1; fi
+            echo '::warning::No stable key supplied: disposable CI APK, not an update package.'
+            echo 'kind=disposable-ci-key' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and verify Android
+        run: |
+          set -euo pipefail
+          if [ '${{ steps.signing-key.outputs.kind }}' = configured-key ]; then
+            test -n "${AXIOM_DEBUG_KEYSTORE_PATH:-}" && test -s "$AXIOM_DEBUG_KEYSTORE_PATH"
+          fi
+          gradle --no-daemon lintDebug testDebugUnitTest assembleDebug assembleDebugAndroidTest
+      - name: Verify APK identity and signing continuity
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find app/build/outputs/apk/debug -name '*.apk' -type f)
+          test "${#apks[@]}" -eq 1
+          APK="${apks[0]}"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" > app/build/apk-signing.txt
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" > app/build/apk-badging.txt
+          args=()
+          if [ '${{ steps.signing-key.outputs.kind }}' = configured-key ]; then
+            test -s build/expected-cert.txt
+            args+=(--expected-cert-file build/expected-cert.txt)
+          fi
+          python3 tests/apk_gate.py --apk "$APK" --badging app/build/apk-badging.txt --signing app/build/apk-signing.txt --report app/build/apk-acceptance.json "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AXIOM-validation-reports
+          path: |
+            axiom-source/app/build/reports/
+            axiom-source/app/build/test-results/
+            axiom-source/app/build/apk-badging.txt
+            axiom-source/app/build/apk-signing.txt
+            axiom-source/app/build/apk-acceptance.json
+            axiom-source/build/expected-cert.txt
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Android 15 navigation and ledger acceptance
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          script: cd "$GITHUB_WORKSPACE/axiom-source" && bash tests/run-device-acceptance.sh && gradle --no-daemon connectedDebugAndroidTest
+      - name: Verify same-APK production candidate evidence
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find app/build/outputs/apk/debug -name '*.apk' -type f)
+          test "${#apks[@]}" -eq 1
+          python3 tests/production_evidence.py --apk "${apks[0]}" --apk-report app/build/apk-acceptance.json --device-report build/device-smoke/device-acceptance.json --navigation build/device-smoke/navigation-result.txt --results app/build/outputs/androidTest-results --report build/device-smoke/production-evidence.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AXIOM-device-smoke
+          path: |
+            axiom-source/build/device-smoke/
+            axiom-source/app/build/reports/androidTests/
+            axiom-source/app/build/outputs/androidTest-results/
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AXIOM-AI-v32.1.0-${{ steps.signing-key.outputs.kind }}-debug
+          path: axiom-source/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
