@@ -3,6 +3,10 @@ on:
   push:
   workflow_dispatch:
     inputs:
+      research_replays:
+        description: 'Run heavy research-only replays (Build 483-501, cadence, Solana, cohorts). Off by default for speed'
+        type: boolean
+        default: false
       extended_history:
         description: 'Run every archived synthetic release window (slow)'
         type: boolean
@@ -362,6 +366,7 @@ jobs:
           python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP/axiom-fresh482-60.tsv" "$RUNNER_TEMP/axiom-fresh482-90.tsv" --out build/economic-learning/cost-hurdle-482.json
           python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh482-60.tsv" "$RUNNER_TEMP/axiom-fresh482-90.tsv" --micro --out build/economic-learning/micro-482.json
       - name: Build 483 matched fee and minimum sensitivity (research only)
+        if: github.event_name == 'workflow_dispatch' && inputs.research_replays
         run: |
           set -euo pipefail
           mkdir -p build/economic-learning
@@ -373,6 +378,7 @@ jobs:
           python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP/axiom-fresh483-60.tsv" "$RUNNER_TEMP/axiom-fresh483-90.tsv" --out build/economic-learning/cost-hurdle-483.json
           python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh483-60.tsv" "$RUNNER_TEMP/axiom-fresh483-90.tsv" --micro --out build/economic-learning/micro-483.json
       - name: Build 484 matched fee and minimum sensitivity (research only)
+        if: github.event_name == 'workflow_dispatch' && inputs.research_replays
         run: |
           set -euo pipefail
           mkdir -p build/economic-learning
@@ -384,6 +390,7 @@ jobs:
           python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP/axiom-fresh484-60.tsv" "$RUNNER_TEMP/axiom-fresh484-90.tsv" --out build/economic-learning/cost-hurdle-484.json
           python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh484-60.tsv" "$RUNNER_TEMP/axiom-fresh484-90.tsv" --micro --out build/economic-learning/micro-484.json
       - name: Build 485 matched fee and minimum sensitivity (research only)
+        if: github.event_name == 'workflow_dispatch' && inputs.research_replays
         run: |
           set -euo pipefail
           mkdir -p build/economic-learning
@@ -398,6 +405,7 @@ jobs:
           python3 tools/compare_matched_passive.py --pair "$RUNNER_TEMP/axiom-fresh485-60.tsv" build/economic-learning/frequency-485-60.log --pair "$RUNNER_TEMP/axiom-fresh485-90.tsv" build/economic-learning/frequency-485-90.log --out build/economic-learning/passive-485.json
           python3 tools/compare_frequency_cohorts.py build/economic-learning/frequency-485-60.log build/economic-learning/frequency-485-90.log --out build/economic-learning/cadence-485.json
       - name: Build 486 matched fee and minimum sensitivity (research only)
+        if: github.event_name == 'workflow_dispatch' && inputs.research_replays
         run: |
           set -euo pipefail
           mkdir -p build/economic-learning
@@ -412,10 +420,12 @@ jobs:
           python3 tools/compare_matched_passive.py --pair "$RUNNER_TEMP/axiom-fresh486-60.tsv" build/economic-learning/frequency-486-60.log --pair "$RUNNER_TEMP/axiom-fresh486-90.tsv" build/economic-learning/frequency-486-90.log --out build/economic-learning/passive-486.json
           python3 tools/compare_frequency_cohorts.py build/economic-learning/frequency-486-60.log build/economic-learning/frequency-486-90.log --out build/economic-learning/cadence-486.json
       - name: Matched four-window cadence robustness (research only)
+        if: github.event_name == 'workflow_dispatch' && inputs.research_replays
         run: |
           python3 tools/compare_frequency_cohorts.py build/economic-learning/frequency-{485,486}-{60,90}.log --out build/economic-learning/cadence-cohort-486.json
           python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP"/axiom-fresh{485,486}-{60,90}.tsv --out build/economic-learning/cost-cohort-486.json
       - name: Build 491 matched final research windows (offline, not profit approval)
+        if: github.event_name == 'workflow_dispatch' && inputs.research_replays
         run: |
           set -euo pipefail
           mkdir -p build/economic-learning
@@ -429,6 +439,7 @@ jobs:
           python3 tools/compare_cost_hurdle.py "$RUNNER_TEMP"/axiom-fresh{485,486,491}-{60,90}.tsv --out build/economic-learning/cost-cohort-491.json
           python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh491-60.tsv" "$RUNNER_TEMP/axiom-fresh491-90.tsv" --micro --out build/economic-learning/micro-491.json
       - name: Build 496 matched research and cash benchmark (offline, not profit approval)
+        if: github.event_name == 'workflow_dispatch' && inputs.research_replays
         run: |
           set -euo pipefail
           mkdir -p build/economic-learning
@@ -442,6 +453,7 @@ jobs:
           python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh496-60.tsv" "$RUNNER_TEMP/axiom-fresh496-90.tsv" --micro --out build/economic-learning/micro-496.json
           python3 tools/compare_matched_passive.py --pair "$RUNNER_TEMP/axiom-fresh496-60.tsv" build/economic-learning/frequency-496-60.log --pair "$RUNNER_TEMP/axiom-fresh496-90.tsv" build/economic-learning/frequency-496-90.log --out build/economic-learning/passive-496.json
       - name: Build 501 matched ten-window research (offline, not profit approval)
+        if: github.event_name == 'workflow_dispatch' && inputs.research_replays
         run: |
           set -euo pipefail
           mkdir -p build/economic-learning
@@ -455,10 +467,12 @@ jobs:
           python3 tools/compare_small_capital.py "$RUNNER_TEMP/axiom-fresh501-60.tsv" "$RUNNER_TEMP/axiom-fresh501-90.tsv" --micro --out build/economic-learning/micro-501.json
           python3 tools/compare_matched_passive.py --pair "$RUNNER_TEMP/axiom-fresh501-60.tsv" build/economic-learning/frequency-501-60.log --pair "$RUNNER_TEMP/axiom-fresh501-90.tsv" build/economic-learning/frequency-501-90.log --out build/economic-learning/passive-501.json
       - name: Solana simulated exposure comparison (offline)
+        if: github.event_name == 'workflow_dispatch' && inputs.research_replays
         run: |
           mkdir -p build/economic-learning
           python3 tools/compare_solana_exposure.py --out build/economic-learning/solana-exposure-481.json
       - name: Fixed capped trend cohort (synthetic, research only)
+        if: github.event_name == 'workflow_dispatch' && inputs.research_replays
         run: |
           mkdir -p build/economic-learning
           python3 tools/compare_trend_cohorts.py "$RUNNER_TEMP"/axiom-fresh41{0,1,2,3,4,5,6}-{60,90}.tsv --out build/economic-learning/trend-cohorts-416.json
@@ -480,6 +494,7 @@ jobs:
           python3 tools/compare_veto_learning.py build/economic-learning/frequency-430-{60,90}.log --adaptive --regime-payoff --out build/economic-learning/veto-payoff-430.json
           python3 tools/compare_isolated_payoff.py build/economic-learning/frequency-431-{60,90}.log --out build/economic-learning/isolated-431.json
       - name: Fixed slow-trend research comparison
+        if: github.event_name == 'workflow_dispatch' && inputs.research_replays
         run: |
           mkdir -p build/economic-learning
           python3 tools/compare_slow_trend.py "$RUNNER_TEMP/axiom-fresh351.tsv" "$RUNNER_TEMP/axiom-fresh352.tsv" --out build/economic-learning/slow-trend-research.json
@@ -725,7 +740,17 @@ jobs:
           if [ '${{ steps.signing-key.outputs.kind }}' = configured-key ]; then
             test -n "${AXIOM_DEBUG_KEYSTORE_PATH:-}" && test -s "$AXIOM_DEBUG_KEYSTORE_PATH"
           fi
-          gradle --no-daemon lintDebug testDebugUnitTest assembleDebug assembleDebugAndroidTest
+          for attempt in 1 2 3; do
+            if gradle --no-daemon lintDebug testDebugUnitTest assembleDebug assembleDebugAndroidTest 2>&1 | tee "$RUNNER_TEMP/axiom-gradle.log"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ] && grep -Eq 'status code 429|Could not GET|Could not resolve|Could not download' "$RUNNER_TEMP/axiom-gradle.log"; then
+              echo "::warning::Transient Maven repository failure (HTTP 429/download). Retrying in 90 seconds (attempt $((attempt+1))/3)."
+              sleep 90
+            else
+              exit 1
+            fi
+          done
       - name: Verify APK identity and signing continuity
         run: |
           set -euo pipefail
