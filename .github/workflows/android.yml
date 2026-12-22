@@ -108,10 +108,21 @@ jobs:
           java-version: '17'
       - name: Enable job-local host compilation reuse
         run: echo "AXIOM_HOST_CACHE=$RUNNER_TEMP/axiom-host-job" >> "$GITHUB_ENV"
-      - name: Kotlin toolchain check
+      - name: Install pinned Kotlin compiler
+        env:
+          KOTLIN_VERSION: '2.2.21'
         run: |
+          set -euo pipefail
           java -version
-          command -v kotlinc || { echo "::error::Kotlin compiler is missing from the runner."; exit 1; }
+          if ! command -v kotlinc >/dev/null 2>&1; then
+            zip="$RUNNER_TEMP/kotlin-compiler-$KOTLIN_VERSION.zip"
+            curl -fsSL --retry 3 --retry-delay 5 -o "$zip" \
+              "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
+            test -s "$zip"
+            unzip -q "$zip" -d "$RUNNER_TEMP/kotlin-$KOTLIN_VERSION"
+            echo "$RUNNER_TEMP/kotlin-$KOTLIN_VERSION/kotlinc/bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/kotlin-$KOTLIN_VERSION/kotlinc/bin:$PATH"
+          fi
           kotlinc -version
       - name: Rust research parity (not an APK dependency)
         if: github.event_name == 'push' || inputs.rust_pilot == true
